@@ -1,0 +1,470 @@
+"""Tests for Task 6: WorkspaceTools, PythonSandbox, and opt-in WebTools."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from chain_of_command.contracts import (
+    SandboxProtocol,
+    WebToolsProtocol,
+    WorkspaceToolsProtocol,
+)
+from chain_of_command.graph.models import CommitResult, EvidenceSourceType, GraphDelta
+from chain_of_command.tools.sandbox import _MAX_EVIDENCE_STDOUT_CHARS, PythonSandbox
+from chain_of_command.tools.web_search import _MAX_RESPONSE_BYTES, WebTools
+from chain_of_command.tools.workspace import WorkspaceTools
+from tests.fakes import FakeRunStore, FakeSCADG
+
+
+def test_tool_classes_satisfy_frozen_protocols(tmp_path: Path) -> None:
+    scadg = FakeSCADG("run_proto")
+    ws = WorkspaceTools(tmp_path, scadg)
+    sbx = PythonSandbox()
+    web = WebTools(enabled=False)
+
+    assert isinstance(ws, WorkspaceToolsProtocol)
+    assert isinstance(sbx, SandboxProtocol)
+    assert isinstance(web, WebToolsProtocol)
+
+
+def test_workspace_disabled_when_jail_root_is_none() -> None:
+    scadg = FakeSCADG("run_disabled")
+    ws = WorkspaceTools(None, scadg)
+
+    with pytest.raises(PermissionError, match="disabled"):
+        ws.list_files()
+    with pytest.raises(PermissionError, match="disabled"):
+        ws.read_file("README.md")
+    with pytest.raises(PermissionError, match="disabled"):
+        ws.search_files("foo")
+    with pytest.raises(PermissionError, match="disabled"):
+        ws.stage_file_edit("spec_1", "a.txt", "hello")
+
+
+def test_workspace_path_jail_blocks_traversal_and_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    jail = tmp_path / "jail"
+    outside = tmp_path / "outside"
+    jail.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("TOP_SECRET_DATA", encoding="utf-8")
+    inside = jail / "notes.txt"
+    inside.write_text("line1\nline2\nline3\n", encoding="utf-8")
+
+    scadg = FakeSCADG("run_jail")
+    ws = WorkspaceTools(jail, scadg)
+
+    # Traversal attempts fail before disk I/O
+    with pytest.raises(PermissionError):
+        ws.read_file("../../etc/passwd")
+    with pytest.raises(PermissionError):
+        ws.read_file("../outside/secret.txt")
+    with pytest.raises(PermissionError):
+        ws.stage_file_edit("spec_1", "../outside/pwned.txt", "bad")
+
+    # Outside symlink test (real OS symlink when permitted, deterministic realpath fallback otherwise)
+    link_path = jail / "escape_link.txt"
+    symlink_created = False
+    try:
+        os.symlink(secret, link_path)
+        symlink_created = True
+    except OSError:
+        symlink_created = False
+
+    if symlink_created:
+        with pytest.raises(PermissionError):
+            ws.read_file("escape_link.txt")
+        assert "escape_link.txt" not in ws.list_files()
+    else:
+        real_realpath = os.path.realpath
+        resolved_secret = str(secret.resolve())
+
+        def _fake_realpath(p: Any, *, strict: bool = False) -> str:
+            if str(p).endswith("escape_link.txt"):
+                return resolved_secret
+            return real_realpath(p, strict=strict)
+
+        monkeypatch.setattr(os.path, "realpath", _fake_realpath)
+        with pytest.raises(PermissionError):
+            ws.read_file("escape_link.txt")
+        monkeypatch.undo()
+
+    # Valid read commits FILE EvidenceNode with exact SHA-256
+    ev, text = ws.read_file("notes.txt", start_line=1, end_line=2)
+    expected_sha = hashlib.sha256(inside.read_bytes()).hexdigest()
+    assert text == "line1\nline2"
+    assert ev.source_type == EvidenceSourceType.FILE
+    assert ev.code_hash == expected_sha
+    assert ev.locator == "notes.txt:L1-L2"
+    snap = scadg.get_snapshot()
+    assert any(node.id == ev.id and node.code_hash == expected_sha for node in snap.evidence)
+
+    # Search works inside jail
+    hits = ws.search_files("line2")
+    assert hits == ["notes.txt:2:line2"]
+
+
+@pytest.mark.asyncio
+async def test_workspace_ownership_concurrent_apply_and_rollback(tmp_path: Path) -> None:
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    file_a = src_dir / "a.py"
+    file_b = src_dir / "b.py"
+    file_a.write_text("ORIGINAL_A = 1\n", encoding="utf-8")
+    file_b.write_text("ORIGINAL_B = 2\n", encoding="utf-8")
+
+    scadg = FakeSCADG("run_1")
+    store = FakeRunStore()
+    ws1 = WorkspaceTools(
+        tmp_path,
+        scadg,
+        owner_globs={"spec_1": ["src/a.py", "src/new_*.py"], "spec_2": ["src/b.py"]},
+        run_id="run_1",
+    )
+
+    # Ownership enforcement: spec_1 cannot edit src/b.py
+    with pytest.raises(PermissionError, match="not authorized"):
+        ws1.stage_file_edit("spec_1", "src/b.py", "HIJACKED = True\n")
+
+    # Stage edits in memory — disk stays untouched
+    patch_a = ws1.stage_file_edit("spec_1", "src/a.py", "UPDATED_A = 10\n")
+    ws1.stage_file_edit("spec_1", "src/new_file.py", "CREATED = True\n")
+    assert not patch_a.applied
+    assert file_a.read_text(encoding="utf-8") == "ORIGINAL_A = 1\n"
+
+    # Overlay dir contains staged edits while host disk remains clean
+    overlay = ws1.overlay_dir("run_1")
+    try:
+        assert (overlay / "src" / "a.py").read_text(encoding="utf-8") == "UPDATED_A = 10\n"
+        assert file_a.read_text(encoding="utf-8") == "ORIGINAL_A = 1\n"
+    finally:
+        ws1.cleanup_overlays()
+        assert not overlay.exists()
+
+    # Concurrent apply_run_patches across two runs sharing the same canonical workspace root
+    scadg2 = FakeSCADG("run_2")
+    ws2 = WorkspaceTools(tmp_path, scadg2, run_id="run_2")
+    ws2.stage_file_edit("spec_2", "src/b.py", "UPDATED_B = 20\n")
+
+    applied_1, applied_2 = await asyncio.gather(
+        ws1.apply_run_patches("run_1", store),
+        ws2.apply_run_patches("run_2", store),
+    )
+    assert set(applied_1) == {"src/a.py", "src/new_file.py"}
+    assert applied_2 == ["src/b.py"]
+    assert file_a.read_text(encoding="utf-8") == "UPDATED_A = 10\n"
+    assert (src_dir / "new_file.py").read_text(encoding="utf-8") == "CREATED = True\n"
+    assert file_b.read_text(encoding="utf-8") == "UPDATED_B = 20\n"
+
+    # Rollback restores byte-exact originals and removes newly created files
+    restored_1 = WorkspaceTools.rollback_run_patches("run_1", store)
+    assert set(restored_1) == {"src/a.py", "src/new_file.py"}
+    assert file_a.read_text(encoding="utf-8") == "ORIGINAL_A = 1\n"
+    assert not (src_dir / "new_file.py").exists()
+
+    restored_2 = WorkspaceTools.rollback_run_patches("run_2", store, jail_root=tmp_path)
+    assert restored_2 == ["src/b.py"]
+    assert file_b.read_text(encoding="utf-8") == "ORIGINAL_B = 2\n"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_sympy_z3_and_host_isolation() -> None:
+    scadg = FakeSCADG("run_sbx")
+    sbx = PythonSandbox(timeout_sec=15, rss_limit_mb=512, vmem_limit_mb=1536)
+
+    code = (
+        "import sympy, z3\n"
+        "x = sympy.Symbol('x')\n"
+        "sol = sympy.solve(x**2 - 9, x)\n"
+        "s = z3.Solver()\n"
+        "a, b = z3.Ints('a b')\n"
+        "s.add(a + b == 10, a > 6, b > 0)\n"
+        "print('SYMPY:', sol, 'Z3:', s.check())\n"
+    )
+    ev, res = await sbx.execute(code, scadg, "spec_1")
+    assert res.ok, f"Sandbox failed: {res.error}\n{res.stderr}"
+    assert "SYMPY: [-3, 3] Z3: sat" in res.stdout
+    assert ev.source_type == EvidenceSourceType.Z3_SOLVER
+    assert ev.verified is True
+    assert any(node.id == ev.id for node in scadg.get_snapshot().evidence)
+
+    # Host process must NEVER have imported sympy or z3!
+    assert "sympy" not in sys.modules
+    assert "z3" not in sys.modules
+
+
+@pytest.mark.asyncio
+async def test_sandbox_execute_batch_single_spawn() -> None:
+    scadg = FakeSCADG("run_batch")
+    sbx = PythonSandbox(timeout_sec=15, rss_limit_mb=512, vmem_limit_mb=1536)
+
+    results = await sbx.execute_batch(
+        {
+            "check_1": "import os; print(os.getpid())",
+            "check_2": "import os; assert 2 + 2 == 4; print(os.getpid())",
+            "check_fail": "assert 10 > 20, 'budget exceeded'",
+        },
+        scadg,
+        "det_gate",
+    )
+    assert results["check_1"].ok is True
+    assert results["check_2"].ok is True
+    assert results["check_fail"].ok is False
+    assert "budget exceeded" in (results["check_fail"].error or "")
+    # Both checks ran in the exact same single subprocess PID!
+    assert results["check_1"].stdout.strip() == results["check_2"].stdout.strip()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_blocks_network_process_ctypes_env_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COC_SUPER_SECRET_API_KEY", "sk-never-leak-12345")
+    scadg = FakeSCADG("run_sec")
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+
+    # Environment secret isolation
+    _, env_res = await sbx.execute(
+        "import os; print('LEAK' if 'COC_SUPER_SECRET_API_KEY' in os.environ else 'CLEAN')",
+        scadg,
+        "spec_sec",
+    )
+    assert env_res.ok is True
+    assert env_res.stdout.strip() == "CLEAN"
+
+    # Security blocklist checks in a single batch
+    sec_results = await sbx.execute_batch(
+        {
+            "socket": "import socket; socket.socket()",
+            "subprocess": "import subprocess; subprocess.run(['echo', 'hi'])",
+            "os_system": "import os; os.system('echo hi')",
+            "ctypes": "import ctypes; print(ctypes)",
+            "urllib": "import urllib.request; urllib.request.urlopen('https://example.com')",
+        },
+        scadg,
+        "spec_sec",
+    )
+    for name, res in sec_results.items():
+        assert res.ok is False, f"Expected '{name}' to be blocked by sandbox"
+        assert "PermissionError" in (res.error or ""), f"Unexpected error for {name}: {res.error}"
+
+    # Infinite loop terminates cleanly at timeout
+    fast_sbx = PythonSandbox(timeout_sec=1, rss_limit_mb=512, vmem_limit_mb=1536)
+    ev_to, res_to = await fast_sbx.execute("while True:\n    pass", scadg, "spec_sec")
+    assert res_to.ok is False
+    assert res_to.timed_out is True
+    assert ev_to.verified is False
+
+
+@pytest.mark.asyncio
+async def test_web_tools_offline_default_and_opt_in_provenance() -> None:
+    scadg = FakeSCADG("run_web")
+
+    # Disabled by default
+    offline = WebTools()
+    with pytest.raises(PermissionError, match="disabled"):
+        await offline.web_search("test query", scadg)
+    with pytest.raises(PermissionError, match="disabled"):
+        await offline.web_fetch("https://example.org/report", scadg)
+
+    # Opt-in mocked search & fetch log immutable EvidenceNodes with URL & timestamp
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if "duckduckgo.com" in str(request.url):
+            html = (
+                '<html><body><a class="result__a" href="https://data.example.org/q4">Q4 Report</a>'
+                '<a class="result__snippet">Revenue grew 14% to $1.2M.</a></body></html>'
+            )
+            return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+        if str(request.url) == "https://data.example.org/q4":
+            html = (
+                "<html><head><script>var secret=1;</script></head>"
+                "<body><h1>Q4 Report</h1><p>Revenue reached $1.2 million.</p></body></html>"
+            )
+            return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    online = WebTools(enabled=True, provider="duckduckgo", transport=transport)
+
+    ev_search, text_search = await online.web_search("Q4 report", scadg)
+    assert ev_search.source_type == EvidenceSourceType.WEB_SEARCH
+    assert ev_search.url == "https://data.example.org/q4"
+    assert ev_search.retrieved_at is not None
+    assert "https://data.example.org/q4" in text_search
+    assert "Revenue grew 14%" in text_search
+
+    ev_fetch, text_fetch = await online.web_fetch("https://data.example.org/q4", scadg)
+    assert ev_fetch.source_type == EvidenceSourceType.WEB_FETCH
+    assert ev_fetch.url == "https://data.example.org/q4"
+    assert "Revenue reached $1.2 million." in text_fetch
+    assert "var secret=1" not in text_fetch
+
+    snap = scadg.get_snapshot()
+    logged_ids = {node.id for node in snap.evidence}
+    assert ev_search.id in logged_ids
+    assert ev_fetch.id in logged_ids
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_file_patch_race_and_cross_restart_rollback(tmp_path: Path) -> None:
+    """Review Focus #3: two concurrent runs patching the EXACT same target file + restart rollback."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    shared = src_dir / "shared.py"
+    shared.write_text("VALUE = 0\n", encoding="utf-8")
+
+    store = FakeRunStore()
+    ws_a = WorkspaceTools(
+        tmp_path,
+        FakeSCADG("run_race_a"),
+        owner_globs={"spec_1": ["src/**/*.py"]},
+        run_id="run_race_a",
+    )
+    ws_b = WorkspaceTools(
+        tmp_path,
+        FakeSCADG("run_race_b"),
+        owner_globs={"spec_1": ["src/**/*.py"]},
+        run_id="run_race_b",
+    )
+
+    ws_a.stage_file_edit("spec_1", "src/shared.py", "VALUE = 1\n")
+    ws_b.stage_file_edit("spec_1", "src/shared.py", "VALUE = 2\n")
+
+    res_a, res_b = await asyncio.gather(
+        ws_a.apply_run_patches("run_race_a", store),
+        ws_b.apply_run_patches("run_race_b", store),
+    )
+    assert res_a == ["src/shared.py"]
+    assert res_b == ["src/shared.py"]
+
+    final_text = shared.read_text(encoding="utf-8")
+    assert final_text in {"VALUE = 1\n", "VALUE = 2\n"}
+
+    # Simulate process restart by clearing class-level root cache; rollback recovers from store events!
+    WorkspaceTools._RUN_JAIL_ROOTS.clear()
+    second_run = "run_race_b" if final_text == "VALUE = 2\n" else "run_race_a"
+    first_run = "run_race_a" if second_run == "run_race_b" else "run_race_b"
+
+    WorkspaceTools.rollback_run_patches(second_run, store)
+    WorkspaceTools.rollback_run_patches(first_run, store)
+    assert shared.read_text(encoding="utf-8") == "VALUE = 0\n"
+
+
+class _AsyncYieldNoneSCADG(FakeSCADG):
+    """SCADG whose commit_delta yields None via asyncio.sleep(0) before committing."""
+
+    async def commit_delta(
+        self,
+        delta: GraphDelta,
+        expected_version: int | None = None,
+    ) -> CommitResult:
+        await asyncio.sleep(0)
+        return await super().commit_delta(delta, expected_version=expected_version)
+
+
+@pytest.mark.asyncio
+async def test_workspace_async_sleep0_commit_and_segment_glob_boundaries(tmp_path: Path) -> None:
+    """PR #6 Must-Fix #5: asyncio.sleep(0) commit_delta succeeds & `*` does not cross `/`."""
+    src_dir = tmp_path / "src"
+    sub_dir = src_dir / "sub"
+    sub_dir.mkdir(parents=True)
+    (src_dir / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (sub_dir / "b.py").write_text("B = 2\n", encoding="utf-8")
+
+    scadg = _AsyncYieldNoneSCADG("run_async_commit")
+    ws = WorkspaceTools(
+        tmp_path,
+        scadg,
+        owner_globs={
+            "spec_flat": ["src/*.py"],
+            "spec_deep": ["src/**/*.py"],
+        },
+        run_id="run_async_commit",
+    )
+
+    # read_file against async commit_delta yielding None must not crash and must commit EvidenceNode
+    ev, excerpt = ws.read_file("src/a.py")
+    await ws.flush_pending_commits()
+    assert excerpt == "A = 1"
+    assert any(node.id == ev.id for node in scadg.get_snapshot().evidence)
+
+    # Segment-aware glob: `src/*.py` allows `src/a.py` but MUST reject `src/sub/b.py`!
+    ws.stage_file_edit("spec_flat", "src/a.py", "A = 2\n")
+    with pytest.raises(PermissionError, match="not authorized"):
+        ws.stage_file_edit("spec_flat", "src/sub/b.py", "B = 99\n")
+
+    # Recursive `src/**/*.py` allows both shallow and nested files
+    ws.stage_file_edit("spec_deep", "src/a.py", "A = 3\n")
+    ws.stage_file_edit("spec_deep", "src/sub/b.py", "B = 3\n")
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_blocks_ssrf_redirects_and_caps_streamed_bytes() -> None:
+    """PR #6 Must-Fix #6: SSRF private/loopback/redirect blocking and 2 MiB stream cap."""
+    scadg = FakeSCADG("run_ssrf")
+    oversized_body = (
+        b"<html><body><p>" + (b"A" * (_MAX_RESPONSE_BYTES + 100_000)) + b"</p></body></html>"
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if url_str == "https://public.example.org/redirect-metadata":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+            )
+        if url_str == "https://public.example.org/redirect-loopback":
+            return httpx.Response(
+                301,
+                headers={"Location": "http://127.0.0.1:8080/admin"},
+            )
+        if url_str == "https://public.example.org/huge":
+            return httpx.Response(
+                200,
+                content=oversized_body,
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(200, text="should never reach internal host")
+
+    web = WebTools(enabled=True, transport=httpx.MockTransport(_handler))
+
+    for blocked_url in (
+        "http://127.0.0.1/secret",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/internal",
+        "http://192.168.1.1/router",
+        "http://[::1]/local",
+        "http://localhost:8765/api/runs",
+        "https://public.example.org/redirect-metadata",
+        "https://public.example.org/redirect-loopback",
+    ):
+        with pytest.raises(PermissionError, match="SSRF"):
+            await web.web_fetch(blocked_url, scadg)
+
+    # Oversized response is cleanly capped during streaming without error or unbounded buffering
+    ev_huge, text_huge = await web.web_fetch("https://public.example.org/huge", scadg)
+    assert ev_huge.source_type == EvidenceSourceType.WEB_FETCH
+    assert len(text_huge) <= 8000
+    assert text_huge.startswith("AAAA")
+
+
+@pytest.mark.asyncio
+async def test_sandbox_truncates_huge_stdout_in_evidence_node() -> None:
+    """PR #6 Should-Fix #3: truncate EvidenceNode.quote_or_stdout to protect SQLite snapshot size."""
+    scadg = FakeSCADG("run_trunc")
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    ev, res = await sbx.execute("print('X' * 50000)", scadg, "spec_1")
+    assert res.ok is True
+    assert len(ev.quote_or_stdout) <= _MAX_EVIDENCE_STDOUT_CHARS
+    assert ev.quote_or_stdout.endswith("... [truncated]")
