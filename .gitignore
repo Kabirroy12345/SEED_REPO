@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coc/
+*.db
+*.db-shm
+*.db-wal
+dist/
+build/
+.env
+SEED Hackathon 2026 Abstract Guide.pdf
+Sample Abstract _ SEED Hackathon 2026.pdf

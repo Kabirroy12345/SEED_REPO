@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and locked dependencies
+        run: |
+          uv python install 3.12
+          uv sync --frozen
+
+      - name: Enforce PR contract, dependency, anti-tampering, and lane guardrails
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: python .github/scripts/check_pr_guard.py
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Strict static type check (basedpyright)
+        run: uv run basedpyright
+
+      - name: Architecture boundary check (import-linter)
+        run: uv run lint-imports
+
+      - name: Run unit and frozen contract tests
+        run: uv run pytest -v

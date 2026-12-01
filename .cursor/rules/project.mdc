@@ -1,0 +1,12 @@
+---
+description: Universal Chain of Command architecture, lane ownership, and contract rules
+globs:
+alwaysApply: true
+---
+
+Read and follow `AGENTS.md` at the repository root strictly.
+1. Do not edit frozen spine files (`contracts.py`, `graph/models.py`, `pyproject.toml`, `uv.lock`, `.github/`, `tests/contracts/`).
+2. Stay strictly inside your assigned lane paths (Lane 1 Ari, Lane 2 Kabir, Lane 3 Tejas).
+3. Never import `sympy`, `z3`, `torch`, or `transformers` in host process modules.
+4. Do not add `@pytest.mark.skip`, `xfail`, or unexplained `# type: ignore`.
+5. Run `uv run ruff check . && uv run ruff format --check . && uv run basedpyright && uv run lint-imports && uv run pytest -v` before completing work.

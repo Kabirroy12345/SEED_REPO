@@ -1,0 +1,1 @@
+"""Frozen contract tests package."""
