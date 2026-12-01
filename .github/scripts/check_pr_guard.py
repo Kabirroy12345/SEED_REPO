@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 FROZEN_PREFIXES = (
+    "src/chain_of_command/config.py",
     "src/chain_of_command/contracts.py",
     "src/chain_of_command/graph/models.py",
     ".github/",
@@ -32,6 +33,7 @@ LANE_OWNERSHIP: dict[str, tuple[str, ...]] = {
         "src/chain_of_command/agents/synthesizer.py",
         "src/chain_of_command/scheduler/dag.py",
         "src/chain_of_command/scheduler/orchestrator.py",
+        "tests/fakes.py",
     ),
     "lane2": (
         "src/chain_of_command/tools/",
@@ -132,6 +134,22 @@ def evaluate_pr_changes(
                     f"Branch `{head_ref}` ({branch_lane}) modified `{path}` owned by `{owner}` "
                     "without `cross-lane-approved` label."
                 )
+    elif branch_lane not in LANE_OWNERSHIP and "cross-lane-approved" not in labels:
+        unprefixed_lane_files = [
+            path
+            for path in changed_files
+            if _owner_lane(path) is not None
+            and not (
+                any(_matches_prefix(path, p) for p in FROZEN_PREFIXES)
+                and "contract-change" in labels
+            )
+        ]
+        if unprefixed_lane_files:
+            errors.append(
+                f"Branch `{head_ref}` modifies exclusive lane files without a "
+                "`lane1/`, `lane2/`, or `lane3/` branch prefix (or `cross-lane-approved` label): "
+                + ", ".join(sorted(set(unprefixed_lane_files)))
+            )
 
     return errors
 
@@ -141,19 +159,37 @@ def _git_output(*args: str) -> str:
     return proc.stdout
 
 
-def _collect_git_diff(base_sha: str) -> tuple[list[str], list[str], dict[str, list[str]]]:
-    status_out = _git_output("diff", "--name-status", f"{base_sha}...HEAD")
+def parse_name_status(status_out: str) -> tuple[list[str], list[str]]:
+    """Parse `git diff --name-status` handling modifications, deletions, renames, and copies."""
     changed_files: list[str] = []
     deleted_files: list[str] = []
+    seen_changed: set[str] = set()
     for raw_line in status_out.splitlines():
         if not raw_line.strip():
             continue
         parts = raw_line.split("\t")
         status = parts[0]
-        path = parts[-1]
-        changed_files.append(path)
-        if status.startswith("D"):
-            deleted_files.append(path)
+        if status.startswith(("R", "C")) and len(parts) >= 3:
+            src_path, dst_path = parts[1], parts[2]
+            for p in (src_path, dst_path):
+                if p not in seen_changed:
+                    changed_files.append(p)
+                    seen_changed.add(p)
+            if status.startswith("R"):
+                deleted_files.append(src_path)
+        else:
+            path = parts[-1]
+            if path not in seen_changed:
+                changed_files.append(path)
+                seen_changed.add(path)
+            if status.startswith("D"):
+                deleted_files.append(path)
+    return changed_files, deleted_files
+
+
+def _collect_git_diff(base_sha: str) -> tuple[list[str], list[str], dict[str, list[str]]]:
+    status_out = _git_output("diff", "--name-status", f"{base_sha}...HEAD")
+    changed_files, deleted_files = parse_name_status(status_out)
 
     added_lines_by_file: dict[str, list[str]] = {}
     diff_out = _git_output("diff", "--unified=0", f"{base_sha}...HEAD")
