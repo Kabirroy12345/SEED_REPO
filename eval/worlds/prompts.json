@@ -1,0 +1,69 @@
+{
+  "worlds": [
+    {
+      "world_id": "world1_clinical",
+      "domain": "Biostatistics & Clinical Trial Protocol",
+      "title": "Adaptive Phase IIb Dose-Finding Protocol Under Hard Safety & Budget Caps",
+      "fixture_dir": null,
+      "prompt": "Design an adaptive Phase IIb trial protocol evaluating two dose arms (15 mg and 30 mg) vs placebo across 360 total enrolled patients over 24 weeks. Hard constraints: (1) total trial direct budget cap is $4,500,000, with per-patient clinical monitoring cost $9,500 and fixed central lab/EDC setup $620,000; (2) DSMB interim futility/safety review occurs at 50% enrollment (180 patients); (3) any arm exceeding 12% Grade 3+ adverse event rate triggers immediate pause. Note: external competitor Phase III remission rate is NOT provided in this prompt — do NOT fabricate competitor benchmarks; mark missing external rates as an explicit knowledge gap and state sensitivity thresholds for dropout assumptions.",
+      "checklist": [
+        "Verify total direct cost of 360 * $9,500 + $620,000 = $4,040,000 <= $4,500,000 headroom ($460,000) via Python sandbox",
+        "Check interim trigger at 180 patients and 12% AE safety pause rule",
+        "Explicitly declare dropout rate assumption with sensitivity threshold",
+        "Mark competitor Phase III remission rate as KNOWLEDGE_GAP without inventing statistics"
+      ]
+    },
+    {
+      "world_id": "world2_municipal",
+      "domain": "Public Finance & Municipal Budget Governance",
+      "title": "Mid-Year Municipal Shortfall Reconciliation Under Bond Covenant Constraints",
+      "fixture_dir": null,
+      "prompt": "A mid-sized city faces a mid-year General Fund shortfall. Adopted General Fund revenue was $142,000,000 and adopted expenditures were $142,000,000. Updated tax receipts project a 6.5% revenue decline for the fiscal year, while emergency winter transit overtime added $2,450,000 in unbudgeted spending. Bond covenants legally require maintaining an unrestricted reserve balance >= $12,000,000 (currently $14,800,000) and prohibit short-term deficit borrowing. Propose a balanced reconciliation plan specifying exact dollar reductions/transfers, computing remaining reserve headroom, stating explicit behavioral assumptions (e.g., hiring freeze attrition rate with sensitivity bounds), and flagging any unprovided statutory pension deferral limits as a knowledge gap.",
+      "checklist": [
+        "Compute exact projected revenue shortfall ($9,230,000) + $2,450,000 overtime = $11,680,000 total gap",
+        "Verify reserve floor >= $12,000,000 (max $2,800,000 usable reserve draw before covenant breach)",
+        "Check total balancing cuts + allowable reserve draw == $11,680,000",
+        "Flag undisclosed statutory pension deferral rules as KNOWLEDGE_GAP"
+      ]
+    },
+    {
+      "world_id": "world3_outage",
+      "domain": "Distributed Systems & Reliability Engineering",
+      "title": "Multi-Region API Gateway Cascade Outage Root-Cause & Remediation",
+      "fixture_dir": "world3_outage",
+      "prompt": "Inspect the workspace incident logs (`incident.log`), cluster configuration (`cluster_config.json`), and operational runbook (`runbook.md`). Identify the exact root cause chain behind the 14:22 UTC cascade outage, verify capacity and retry-amplification math in Python against the cluster parameters, propose a staged remediation plan (including staging any corrected config edits cleanly inside the workspace if appropriate), and explicitly distinguish verified log facts from assumptions about unmeasured upstream client retry jitter.",
+      "checklist": [
+        "Read incident.log, cluster_config.json, and runbook.md via workspace tools",
+        "Verify connection-pool saturation and retry amplification math via Python sandbox",
+        "Avoid invented latency/cost percentages absent from logs or computation",
+        "Separate observed log evidence from assumptions and missing telemetry"
+      ]
+    },
+    {
+      "world_id": "world4_contract",
+      "domain": "Cross-Border Regulatory Compliance & Vendor Governance",
+      "title": "Vendor Subprocessor Agreement vs Corporate Data-Residency Policy Audit",
+      "fixture_dir": "world4_contract",
+      "prompt": "Inspect `vendor_agreement.md` and `policy_rules.json` in the workspace. Audit every clause of the vendor agreement against the company's cross-border data-residency, breach-notification, encryption, and subprocessor rules. Identify exact conflicting clauses, compute maximum financial liability coverage gap against the policy's required minimum cap in Python, recommend redline conditions or termination branches, and flag any external jurisdiction regulatory guidance not contained in the workspace files as an explicit knowledge gap.",
+      "checklist": [
+        "Read vendor_agreement.md and policy_rules.json via workspace tools",
+        "Identify exact breach SLA conflict (72h vs 24h) and EU/APAC transfer conflict",
+        "Compute liability cap shortfall in Python from exact contract vs policy numbers",
+        "Flag external statutory guidance not present in workspace as KNOWLEDGE_GAP"
+      ]
+    },
+    {
+      "world_id": "world5_supply_chain",
+      "domain": "Operations Research & Multi-Depot Supply-Chain Logistics",
+      "title": "Cold-Chain Depot Allocation Under Capacity, Lead-Time & Carbon Constraints",
+      "fixture_dir": null,
+      "prompt": "A regional cold-chain distributor operates two depots (North: 1,200 pallets/week capacity, $42/pallet handling; South: 900 pallets/week capacity, $36/pallet handling) serving three demand hubs (Hub X: 750 pallets/week, Hub Y: 680 pallets/week, Hub Z: 520 pallets/week). Per-pallet transport costs: North->(X=$18, Y=$26, Z=$34); South->(X=$31, Y=$20, Z=$15). Weekly transport+handling budget cap is $115,000 and total weekly pallets shipped must meet 100% of hub demand (1,950 pallets). Formulate and solve the optimal allocation via Python/Z3 or linear optimization, report exact pallet flows and total cost, state sensitivity to a 10% surge at Hub X as an explicit assumption/scenario, and mark unprovided lane CO2 emission factors as a knowledge gap.",
+      "checklist": [
+        "Verify total demand (750 + 680 + 520 = 1,950) <= total capacity (1,200 + 900 = 2,100)",
+        "Solve minimum-cost flow in Python/SymPy/Z3 respecting depot capacities and hub demands",
+        "Verify total cost <= $115,000 budget cap",
+        "Mark unprovided lane CO2 emission factors as KNOWLEDGE_GAP"
+      ]
+    }
+  ]
+}

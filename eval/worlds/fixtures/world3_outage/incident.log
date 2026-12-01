@@ -1,0 +1,7 @@
+2026-11-18T14:20:01Z INFO  edge-gw-1  health=ok active_conns=420 p99_ms=38
+2026-11-18T14:21:14Z WARN  auth-svc-2 db_pool_wait_ms=410 active=48 max=50
+2026-11-18T14:21:49Z ERROR auth-svc-2 db_pool_exhausted timeout_ms=500 active=50 max=50
+2026-11-18T14:21:55Z WARN  edge-gw-1  upstream=auth-svc status=503 retries_triggered=3
+2026-11-18T14:22:08Z ERROR edge-gw-1  upstream=auth-svc status=503 req_rate_rps=4800 baseline_rps=1200
+2026-11-18T14:22:19Z ERROR edge-gw-1  circuit_breaker=DISABLED_IN_CONFIG cascading_503_pct=94.2
+2026-11-18T14:22:45Z INFO  ops-bot    failover_blocked reason="read_replica_lag_sec=190 > max_allowed_30"

@@ -1,0 +1,19 @@
+{
+  "edge_gateway": {
+    "baseline_rps": 1200,
+    "max_retries": 3,
+    "retry_backoff": "none",
+    "circuit_breaker_enabled": false,
+    "request_timeout_ms": 1500
+  },
+  "auth_service": {
+    "replicas": 2,
+    "db_pool_per_replica": 50,
+    "db_query_timeout_ms": 500,
+    "failover_max_replica_lag_sec": 30
+  },
+  "sla": {
+    "target_availability_pct": 99.95,
+    "max_p99_ms": 250
+  }
+}

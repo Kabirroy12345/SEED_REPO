@@ -1,0 +1,227 @@
+"""Tests for Task 13: Colab Pro vLLM notebook, fault-injection suite, and 5-world eval runner."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from chain_of_command import cli
+from chain_of_command.config import RuntimeConfig, resolve_config
+from chain_of_command.graph.models import (
+    BaselineResult,
+    EvidenceNode,
+    EvidenceSourceType,
+    GraphSnapshot,
+    RunResult,
+    RunState,
+    RunStatus,
+)
+from chain_of_command.graph.store import RunStore
+from eval.fault_injection.suite import run_fault_injection_suite
+from eval.runner import (
+    DEFAULT_FIXTURES_DIR,
+    load_world_specs,
+    run_5_world_eval,
+)
+from tests.fakes import FakeLLMClient
+
+
+def _dir_checksums(root: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            hashes[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return hashes
+
+
+@pytest.mark.asyncio
+async def test_fault_injection_suite_catches_all_four_cases_zero_loops(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "faults.db")
+    try:
+        report = await run_fault_injection_suite(store)
+        assert report.total_cases == 4
+        assert report.caught_cases == 4
+        assert report.unsupported_leaked == 0
+        assert report.contradictions_leaked == 0
+        assert report.infinite_loops == 0
+        assert report.passed is True
+        assert len(store.list_runs()) == 4
+    finally:
+        store.close()
+
+
+def test_five_unrelated_worlds_and_colab_notebook() -> None:
+    worlds = load_world_specs()
+    assert len(worlds) == 5
+    domains = {w.domain for w in worlds}
+    assert len(domains) == 5
+    world_ids = {w.world_id for w in worlds}
+    assert world_ids == {
+        "world1_clinical",
+        "world2_municipal",
+        "world3_outage",
+        "world4_contract",
+        "world5_supply_chain",
+    }
+    assert (DEFAULT_FIXTURES_DIR / "world3_outage" / "incident.log").exists()
+    assert (DEFAULT_FIXTURES_DIR / "world4_contract" / "policy_rules.json").exists()
+
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "colab_vllm_server.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    nb_source = "\n".join("".join(cell.get("source", [])) for cell in nb["cells"])
+    assert "--enable-prefix-caching" in nb_source
+    assert "cloudflared" in nb_source
+    assert "configure_model" in nb_source
+
+
+class _MutatingTeamStub:
+    """Stub team runner that mutates its cloned workspace to prove fixture isolation."""
+
+    def __init__(self, cfg: RuntimeConfig, store: RunStore) -> None:
+        self._cfg = cfg
+        self._store = store
+
+    async def run(
+        self,
+        prompt: str,
+        *,
+        run_id: str | None = None,
+        workspace_path: Path | None = None,
+        apply_patches: bool = True,
+        blind_output: bool = True,
+        progress_cb: Any = None,
+    ) -> RunResult:
+        rid = run_id or "team_eval"
+        if workspace_path is not None and apply_patches:
+            (workspace_path / "team_mutation.txt").write_text("mutated-by-team\n", encoding="utf-8")
+
+        return RunResult(
+            run_id=rid,
+            status=RunStatus(
+                run_id=rid,
+                run_type="team",
+                state=RunState.COMPLETED,
+                profile=self._cfg.profile.name,
+                model=self._cfg.endpoint.model,
+                progress=1.0,
+                phase="completed",
+                llm_calls=4,
+                input_tokens=100,
+                output_tokens=60,
+            ),
+            final_answer="[KNOWLEDGE_GAP] Grounded strictly in prompt and workspace evidence.",
+            snapshot=GraphSnapshot(
+                run_id=rid,
+                evidence=[
+                    EvidenceNode(
+                        id="E1",
+                        source_type=EvidenceSourceType.FILE,
+                        locator="workspace",
+                        quote_or_stdout="verified",
+                    )
+                ],
+            ),
+            blind_output=blind_output,
+        )
+
+
+class _MutatingBaselineStub:
+    """Stub baseline runner verifying workspace isolation from Team & committed fixtures."""
+
+    def __init__(self, cfg: RuntimeConfig, store: RunStore) -> None:
+        self._cfg = cfg
+        self._store = store
+
+    async def run(
+        self,
+        prompt: str,
+        *,
+        run_id: str | None = None,
+        workspace_path: Path | None = None,
+        apply_patches: bool = True,
+    ) -> BaselineResult:
+        rid = run_id or "base_eval"
+        if workspace_path is not None:
+            # Baseline MUST NOT see team_mutation.txt from Team's isolated clone!
+            assert not (workspace_path / "team_mutation.txt").exists()
+            (workspace_path / "base_mutation.txt").write_text("mutated-by-base\n", encoding="utf-8")
+
+        return BaselineResult(
+            run_id=rid,
+            status=RunStatus(
+                run_id=rid,
+                run_type="baseline",
+                state=RunState.COMPLETED,
+                profile=self._cfg.profile.name,
+                model=self._cfg.endpoint.model,
+                progress=1.0,
+                phase="completed",
+                llm_calls=2,
+                input_tokens=80,
+                output_tokens=40,
+            ),
+            final_answer="Baseline summary with unbacked 91.5% estimate.",
+            evidence=[],
+        )
+
+
+@pytest.mark.asyncio
+async def test_5_world_eval_clones_fixtures_without_mutation_and_writes_reports(
+    tmp_path: Path,
+) -> None:
+    before_hashes = _dir_checksums(DEFAULT_FIXTURES_DIR)
+    store = RunStore(tmp_path / "eval.db")
+    out_dir = tmp_path / "reports"
+    team_cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "vllm",
+            "COC_LLM_MODEL": "Qwen/Qwen3-8B",
+            "COC_LLM_BASE_URL": "https://demo.trycloudflare.com/v1",
+        }
+    )
+    goliath_cfg = resolve_config(
+        env={"COC_LLM_PROVIDER": "openai", "COC_LLM_MODEL": "gpt-4.1", "OPENAI_API_KEY": "sk-test"}
+    )
+    judge_llm = FakeLLMClient([json.dumps({"winner": "A", "rationale": "Better grounded."})] * 10)
+
+    try:
+        summary = await run_5_world_eval(
+            store,
+            team_config=team_cfg,
+            goliath_config=goliath_cfg,
+            judge_llm=judge_llm,
+            orchestrator_factory=lambda c, s: _MutatingTeamStub(c, s),  # type: ignore[arg-type,return-value] # reason: RunStore satisfies RunStoreProtocol
+            baseline_factory=lambda c, s: _MutatingBaselineStub(c, s),  # type: ignore[arg-type,return-value] # reason: RunStore satisfies RunStoreProtocol
+            output_dir=out_dir,
+            seed=42,
+        )
+
+        assert summary.worlds_count == 5
+        assert summary.judged_worlds == 5
+        assert summary.team_model == "Qwen/Qwen3-8B"
+        assert summary.baseline_model == "gpt-4.1"
+        assert summary.team_unsupported_rate == 0.0
+        assert summary.baseline_unsupported_rate > 0.0
+        assert summary.team_gap_rate == 1.0
+        assert (out_dir / "eval_summary.json").exists()
+        assert (out_dir / "eval_summary.md").exists()
+
+        # Committed fixtures must remain 100% clean and untouched
+        assert _dir_checksums(DEFAULT_FIXTURES_DIR) == before_hashes
+    finally:
+        store.close()
+
+
+def test_cli_eval_fault_injection_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = cli.main(
+        ["eval", "--fault-injection", "--json", "--data-dir", str(tmp_path / "cli_coc")]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["fault_injection"]["passed"] is True
+    assert payload["fault_injection"]["caught_cases"] == 4
