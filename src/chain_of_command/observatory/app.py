@@ -22,11 +22,17 @@ from starlette.staticfiles import StaticFiles
 
 from chain_of_command.contracts import ComparatorProtocol, RunStoreProtocol
 from chain_of_command.graph.models import ComparisonReport, GraphSnapshot, ProseAuditMetrics
+from chain_of_command.observatory._shared import (
+    LightweightProseMatcher,
+    extract_verified_evidence_texts,
+    read_final_answer,
+    read_store_events,
+    read_store_prompt,
+    scrub_blind_output,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\},;]+", re.IGNORECASE)
-_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])[-+]?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?")
 _ASSUMPTION_RE = re.compile(
     r"(?:\[(?:EXPLICIT_)?ASSUMPTION\]|\[CONDITIONAL(?:_BRANCH)?\]|"
     r"\b(?:assumed|assuming|explicit\s+assumption|sensitivity\s+threshold|conditional\s+on)\b)",
@@ -36,70 +42,13 @@ _GAP_RE = re.compile(
     r"(?:\[KNOWLEDGE_GAP\]|\b(?:knowledge\s+gap|missing\s+(?:fact|data)|unverifiable|cannot\s+verify)\b)",
     re.IGNORECASE,
 )
-_SCRUB_RE = re.compile(
-    r"\b(?:spec|specialist|worker)[_\-\s]?\d+\b|\[REDACTED_OWNER\]", re.IGNORECASE
-)
-
-
-def _read_events(store: RunStoreProtocol, run_id: str) -> list[dict[str, Any]]:
-    list_fn = getattr(store, "list_events", None)
-    if callable(list_fn):
-        raw = list_fn(run_id)
-        if isinstance(raw, list):
-            return [e for e in raw if isinstance(e, dict)]
-    events_map = getattr(store, "events", None)
-    if isinstance(events_map, dict):
-        raw = events_map.get(run_id, [])
-        if isinstance(raw, list):
-            return [e for e in raw if isinstance(e, dict)]
-    return []
-
-
-def _read_prompt(
-    store: RunStoreProtocol,
-    run_id: str,
-    events: list[dict[str, Any]],
-    snapshot: GraphSnapshot | None,
-) -> str:
-    get_prompt_fn = getattr(store, "get_run_prompt", None)
-    if callable(get_prompt_fn):
-        res = get_prompt_fn(run_id)
-        if isinstance(res, str) and res:
-            return res
-    prompts_map = getattr(store, "prompts", None)
-    if isinstance(prompts_map, dict):
-        res = prompts_map.get(run_id)
-        if isinstance(res, str) and res:
-            return res
-    for evt in events:
-        payload = evt.get("payload")
-        if (
-            isinstance(payload, dict)
-            and isinstance(payload.get("prompt"), str)
-            and payload["prompt"]
-        ):
-            return payload["prompt"]
-    if snapshot and snapshot.prompt_facts:
-        return "\n".join(pf.quote for pf in snapshot.prompt_facts if pf.quote)
-    return ""
-
-
-def _read_final_answer(events: list[dict[str, Any]]) -> str:
-    final_answer = ""
-    for evt in events:
-        etype = str(evt.get("type", ""))
-        payload = evt.get("payload")
-        if not isinstance(payload, dict):
-            continue
-        if etype in {"run_completed", "synthesis_completed", "final_answer"} and isinstance(
-            payload.get("final_answer"), str
-        ):
-            final_answer = payload["final_answer"]
-    return final_answer
 
 
 class _ReadOnlyFallbackComparator:
-    """Self-contained read-only comparator used when no external ComparatorProtocol is injected."""
+    """Self-contained read-only comparator aligned cleanly with `SymmetricComparator`."""
+
+    def __init__(self) -> None:
+        self._matcher = LightweightProseMatcher()
 
     def analyze_prose(
         self,
@@ -114,30 +63,21 @@ class _ReadOnlyFallbackComparator:
         latency_sec: float = 0.0,
         applied_patches_count: int = 0,
     ) -> ProseAuditMetrics:
-        backed_tokens: set[str] = set()
-        allowed_urls: set[str] = set()
-        for src in (prompt, *evidence_texts):
-            backed_tokens.update(m.group(0).replace(",", "") for m in _NUM_RE.finditer(src))
-            allowed_urls.update(u.rstrip(".,;:!?)]}\"'") for u in _URL_RE.findall(src))
-
-        out_nums = [m.group(0) for m in _NUM_RE.finditer(output_text)]
-        unbacked = [n for n in out_nums if n.replace(",", "") not in backed_tokens]
-        out_urls = [u.rstrip(".,;:!?)]}\"'") for u in _URL_RE.findall(output_text)]
-        unverified_urls = sum(1 for u in out_urls if u not in allowed_urls)
-
-        return ProseAuditMetrics(
+        stats = self._matcher.analyze_prose(
+            prompt,
+            output_text,
+            evidence_texts,
             run_id=run_id,
-            extracted_figures_count=len(out_nums),
-            unbacked_figures_count=len(unbacked),
-            unbacked_figures=unbacked,
-            unverified_urls_count=unverified_urls,
-            assumption_markers=len(_ASSUMPTION_RE.findall(output_text)),
-            gap_markers=len(_GAP_RE.findall(output_text)),
             llm_calls=llm_calls,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             latency_sec=latency_sec,
             applied_patches_count=applied_patches_count,
+        )
+        return ProseAuditMetrics(
+            **stats,
+            assumption_markers=len(_ASSUMPTION_RE.findall(output_text)),
+            gap_markers=len(_GAP_RE.findall(output_text)),
         )
 
     def compare_runs(
@@ -151,15 +91,11 @@ class _ReadOnlyFallbackComparator:
             status = store.get_run_status(rid)
             if status is None:
                 raise ValueError(f"Run '{rid}' not found.")
-            events = _read_events(store, rid)
+            events = read_store_events(store, rid)
             snap = store.load_graph_snapshot(rid)
-            prompt = _read_prompt(store, rid, events, snap)
-            answer = _read_final_answer(events)
-            ev_texts = (
-                [e.quote_or_stdout for e in snap.evidence if e.verified and e.quote_or_stdout]
-                if snap
-                else []
-            )
+            prompt = read_store_prompt(store, rid, events, snap)
+            answer = read_final_answer(events)
+            ev_texts = extract_verified_evidence_texts(snap)
             latency = (
                 max(0.0, (status.finished_at - status.started_at).total_seconds())
                 if status.finished_at
@@ -208,9 +144,9 @@ def create_observatory_app(
         if status is None and snapshot is None:
             return JSONResponse({"error": f"Run '{run_id}' not found"}, status_code=404)
 
-        events = _read_events(store, run_id)
-        prompt = _read_prompt(store, run_id, events, snapshot)
-        final_answer = _read_final_answer(events)
+        events = read_store_events(store, run_id)
+        prompt = read_store_prompt(store, run_id, events, snapshot)
+        final_answer = read_final_answer(events)
         messages = [m.model_dump(mode="json") for m in store.list_messages(run_id)]
         backups = [b.model_dump(mode="json") for b in store.load_patch_backups(run_id)]
         resolved_snap = snapshot or GraphSnapshot(run_id=run_id)
@@ -308,10 +244,10 @@ def create_observatory_app(
             )
 
         report = comp.compare_runs(team_id, baseline_id, store)
-        team_events = _read_events(store, team_id)
-        base_events = _read_events(store, baseline_id)
-        team_text = _SCRUB_RE.sub("", _read_final_answer(team_events)).strip()
-        base_text = _SCRUB_RE.sub("", _read_final_answer(base_events)).strip()
+        team_events = read_store_events(store, team_id)
+        base_events = read_store_events(store, baseline_id)
+        team_text = scrub_blind_output(read_final_answer(team_events))
+        base_text = scrub_blind_output(read_final_answer(base_events))
 
         rng = random.Random(seed)
         if rng.random() < 0.5:

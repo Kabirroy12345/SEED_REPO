@@ -7,13 +7,13 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-import httpx2
 import pytest
 import uvicorn
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared._httpx_utils import create_mcp_http_client
 
 from chain_of_command import cli
 from chain_of_command.config import RuntimeConfig, resolve_config
@@ -350,7 +350,7 @@ async def test_streamable_http_byok_header_middleware_precedence(tmp_path: Path)
         port = server.servers[0].sockets[0].getsockname()[1]
 
         try:
-            async with httpx2.AsyncClient(
+            async with create_mcp_http_client(
                 headers={
                     "X-LLM-Provider": "anthropic",
                     "X-LLM-Model": "claude-opus-4-5",
@@ -430,5 +430,233 @@ async def test_mcp_rollback_unknown_run_raises_tool_error(tmp_path: Path) -> Non
         async with Client(mcp, mode="legacy") as client:
             res = await client.call_tool("rollback_patches", {"run_id": "nonexistent_run"})
             assert res.is_error is True
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_start_task_run_baseline_and_rollback_enforce_workspace_jail(tmp_path: Path) -> None:
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("KEEP_ME\n", encoding="utf-8")
+
+    cfg = resolve_config(
+        env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"},
+        tool_args={"workspace_root": str(allowed)},
+    )
+    store = RunStore(tmp_path / "jail.db")
+    seen_configs: list[RuntimeConfig] = []
+
+    try:
+        mcp, _state = create_mcp_server(
+            cfg,
+            store,
+            orchestrator_factory=lambda c, s: _RecordingOrchestrator(c, s, seen_configs),  # type: ignore[arg-type] # reason: RunStore satisfies RunStoreProtocol
+        )
+        # Seed a forged run attempting rollback targeting outside directory
+        store.create_run(
+            RunStatus(
+                run_id="forged_rb",
+                run_type="team",
+                state=RunState.COMPLETED,
+                profile="slm",
+                model="gpt-4.1-mini",
+            ),
+            "Forged rollback test",
+        )
+        from chain_of_command.graph.models import PatchBackup
+
+        store.save_patch_backups(
+            [
+                PatchBackup(
+                    run_id="forged_rb",
+                    relative_path="secret.txt",
+                    existed_before=True,
+                    previous_content="OVERWRITTEN\n",
+                )
+            ]
+        )
+        store.append_event(
+            "forged_rb", "patches_applied", {"jail_root": str(outside), "paths": ["secret.txt"]}
+        )
+
+        async with Client(mcp, mode="legacy") as client:
+            res_start = await client.call_tool(
+                "start_task",
+                {"prompt": "Escape attempt", "workspace_path": str(outside)},
+            )
+            assert res_start.is_error is True
+            assert len(seen_configs) == 0
+            assert store.get_run_status("forged_rb") is not None
+            assert len(store.list_runs()) == 1
+
+            res_base = await client.call_tool(
+                "run_baseline",
+                {"prompt": "Escape baseline", "workspace_path": str(outside)},
+            )
+            assert res_base.is_error is True
+
+            res_rb = await client.call_tool("rollback_patches", {"run_id": "forged_rb"})
+            assert res_rb.is_error is True
+            assert secret.read_text(encoding="utf-8") == "KEEP_ME\n"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_compare_runs_requires_judge_provider_and_cli_preserves_base_url(
+    tmp_path: Path,
+) -> None:
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "ollama", "COC_LLM_MODEL": "qwen3:8b"})
+    store = RunStore(tmp_path / "judge_cfg.db")
+    try:
+        runs_spec: tuple[tuple[str, Literal["team", "baseline"]], ...] = (
+            ("t1", "team"),
+            ("b1", "baseline"),
+        )
+        for rid, rtype in runs_spec:
+            store.create_run(
+                RunStatus(
+                    run_id=rid,
+                    run_type=rtype,
+                    state=RunState.COMPLETED,
+                    profile="slm",
+                    model="qwen3:8b",
+                ),
+                "Prompt $10",
+            )
+            store.append_event(rid, "run_completed", {"final_answer": "Value is $10."})
+
+        mcp, _state = create_mcp_server(cfg, store)
+        async with Client(mcp, mode="legacy") as client:
+            err_res = await client.call_tool(
+                "compare_runs",
+                {
+                    "team_run_id": "t1",
+                    "baseline_run_id": "b1",
+                    "judge_model": "gpt-4.1",
+                },
+            )
+            assert err_res.is_error is True
+
+        vllm_cfg = resolve_config(
+            tool_args={
+                "provider": "vllm",
+                "model": "Qwen/Qwen3-8B",
+                "base_url": "https://abc.trycloudflare.com/v1",
+            }
+        )
+        same_prov_judge = cli._build_eval_subconfig(
+            vllm_cfg,
+            provider=None,
+            model="Qwen/Qwen3-14B",
+            base_url=None,
+        )
+        assert same_prov_judge is not None
+        assert same_prov_judge.endpoint.provider == "vllm"
+        assert same_prov_judge.endpoint.base_url == "https://abc.trycloudflare.com/v1"
+
+        explicit_url_judge = cli._build_eval_subconfig(
+            vllm_cfg,
+            provider="vllm",
+            model="Qwen/Qwen3-14B",
+            base_url="https://judge.trycloudflare.com/v1",
+        )
+        assert explicit_url_judge is not None
+        assert explicit_url_judge.endpoint.base_url == "https://judge.trycloudflare.com/v1"
+
+        parser = cli.build_parser()
+        parsed = parser.parse_args(["eval", "--worlds", "--judge-base-url", "https://j.local/v1"])
+        assert parsed.judge_base_url == "https://j.local/v1"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_server_runtime_state_evicts_tasks_and_bounds_cache(tmp_path: Path) -> None:
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "bounded.db")
+    seen_configs: list[RuntimeConfig] = []
+    try:
+        mcp, state = create_mcp_server(
+            cfg,
+            store,
+            orchestrator_factory=lambda c, s: _RecordingOrchestrator(c, s, seen_configs),  # type: ignore[arg-type] # reason: RunStore satisfies RunStoreProtocol
+        )
+        state.max_cached_results = 4
+        run_ids: list[str] = []
+        async with Client(mcp, mode="legacy") as client:
+            for idx in range(7):
+                started = await client.call_tool("start_task", {"prompt": f"Run {idx}"})
+                rid = json.loads(started.content[0].text)["run_id"]  # type: ignore[union-attr] # reason: TextContent
+                run_ids.append(rid)
+                await client.call_tool("get_task_result", {"run_id": rid})
+            await asyncio.sleep(0.02)
+
+            assert len(state.tasks) == 0
+            assert len(state.results) == 4
+            assert run_ids[0] not in state.results
+
+            # Even evicted runs remain readable from RunStore via get_task_result
+            old_res = await client.call_tool(
+                "get_task_result", {"run_id": run_ids[0], "blind_output": False}
+            )
+            assert old_res.is_error is False
+            old_payload = json.loads(old_res.content[0].text)  # type: ignore[union-attr] # reason: TextContent
+            assert old_payload["run_id"] == run_ids[0]
+            assert "42" in old_payload["final_answer"]
+    finally:
+        store.close()
+
+
+def test_http_allowed_hosts_bearer_auth_and_non_loopback_warning(tmp_path: Path) -> None:
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "sec_http.db")
+    try:
+        mcp, _state = create_mcp_server(cfg, store)
+        with pytest.warns(RuntimeWarning, match="non-loopback"):
+            create_streamable_http_app(mcp, host="0.0.0.0", stateless_http=True)
+
+        guarded = create_streamable_http_app(
+            mcp,
+            host="0.0.0.0",
+            stateless_http=True,
+            allowed_hosts=["trusted.local:8000"],
+            bearer_token="secret-tok",
+        )
+        from starlette.testclient import TestClient
+
+        with TestClient(guarded) as tc:
+            bad_host = tc.post(
+                "/mcp",
+                headers={"Host": "evil.example:8000", "Authorization": "Bearer secret-tok"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            )
+            assert bad_host.status_code in {400, 421}
+
+            bad_auth = tc.post(
+                "/mcp",
+                headers={"Host": "trusted.local:8000"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            )
+            assert bad_auth.status_code == 401
+    finally:
+        store.close()
+
+
+def test_resolve_default_orchestrator_wires_real_main_orchestrator(tmp_path: Path) -> None:
+    from chain_of_command.contracts import OrchestratorProtocol
+    from chain_of_command.mcp_server.server import resolve_default_orchestrator
+    from chain_of_command.scheduler.orchestrator import RunOrchestrator
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "real_orch.db")
+    try:
+        orch = resolve_default_orchestrator(cfg, store)  # type: ignore[arg-type] # reason: RunStore satisfies RunStoreProtocol
+        assert isinstance(orch, RunOrchestrator)
+        assert isinstance(orch, OrchestratorProtocol)
     finally:
         store.close()

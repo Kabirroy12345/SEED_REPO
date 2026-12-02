@@ -234,9 +234,17 @@ class SingleAgentBaseline:
         messages: list[dict[str, str]] = [
             {
                 "role": "system",
-                "content": self._build_system_prompt(
-                    workspace_enabled=ws.jail_root is not None,
-                    web_enabled=self._config.enable_web_search,
+                "content": (
+                    self._build_system_prompt(
+                        workspace_enabled=ws.jail_root is not None,
+                        web_enabled=self._config.enable_web_search,
+                    )
+                    + (
+                        "\nTool call budget is closed for this single-turn run; "
+                        "deliver your complete final answer directly."
+                        if self._max_turns == 1
+                        else ""
+                    )
                 ),
             },
             {"role": "user", "content": prompt},
@@ -244,6 +252,7 @@ class SingleAgentBaseline:
 
         try:
             for turn in range(self._max_turns):
+                tools_allowed = turn < self._max_turns - 1
                 progress = round(min(0.85, 0.1 + 0.75 * ((turn + 1) / self._max_turns)), 3)
                 status = status.model_copy(
                     update={
@@ -268,7 +277,12 @@ class SingleAgentBaseline:
                 parsed = extract_thought_and_payload(resp)
                 payload = parsed.payload if isinstance(parsed.payload, dict) else None
 
-                if payload and isinstance(payload.get("tool"), str) and payload["tool"].strip():
+                if (
+                    tools_allowed
+                    and payload
+                    and isinstance(payload.get("tool"), str)
+                    and payload["tool"].strip()
+                ):
                     tool_name = payload["tool"].strip()
                     raw_args = payload.get("args") or payload.get("arguments") or {}
                     tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
@@ -287,36 +301,18 @@ class SingleAgentBaseline:
                         scadg=scadg,
                     )
                     messages.append({"role": "assistant", "content": resp.text or parsed.reasoning})
-                    if turn + 1 >= self._max_turns:
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    f"TOOL_RESULT ({tool_name}):\n{observation}\n\n"
-                                    "Turn limit reached. Provide your complete final answer now "
-                                    "without calling further tools."
-                                ),
-                            }
-                        )
-                        final_resp = await llm.complete(
-                            messages,
-                            temperature=0.2,
-                            max_tokens=self._config.profile.max_output_tokens_reasoning,
-                        )
-                        llm_calls += 1
-                        input_tokens += final_resp.input_tokens
-                        output_tokens += final_resp.output_tokens
-                        final_parsed = extract_thought_and_payload(final_resp)
-                        if (
-                            isinstance(final_parsed.payload, dict)
-                            and "final_answer" in final_parsed.payload
-                        ):
-                            final_answer = str(final_parsed.payload["final_answer"]).strip()
-                        else:
-                            final_answer = (final_resp.text or final_parsed.reasoning).strip()
-                        break
+                    next_is_final = (turn + 1) >= (self._max_turns - 1)
+                    suffix = (
+                        "\n\nFinal turn reached: do not call further tools. "
+                        "Provide your complete final answer now."
+                        if next_is_final
+                        else ""
+                    )
                     messages.append(
-                        {"role": "user", "content": f"TOOL_RESULT ({tool_name}):\n{observation}"}
+                        {
+                            "role": "user",
+                            "content": f"TOOL_RESULT ({tool_name}):\n{observation}{suffix}",
+                        }
                     )
                     continue
 

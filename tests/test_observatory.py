@@ -240,3 +240,118 @@ async def test_observatory_sse_streams_live_events(tmp_path: Path) -> None:
         )
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_comparator_matches_symmetric_and_streams_peer_message(
+    tmp_path: Path,
+) -> None:
+    from chain_of_command.messaging.bus import MessageBus
+
+    store = RunStore(tmp_path / "obs_fallback.db")
+    try:
+        prompt = "Growth was 14.2857% to $1200000."
+        store.create_run(
+            RunStatus(
+                run_id="t_fb",
+                run_type="team",
+                state=RunState.COMPLETED,
+                profile="slm",
+                model="Qwen/Qwen3-8B",
+            ),
+            prompt,
+        )
+        store.save_graph_snapshot(
+            GraphSnapshot(
+                run_id="t_fb",
+                evidence=[
+                    EvidenceNode(
+                        id="E_url",
+                        source_type=EvidenceSourceType.WEB_FETCH,
+                        locator="fetch://q4",
+                        url="https://example.com/q4",
+                        quote_or_stdout="Q4 release archive",
+                    )
+                ],
+            )
+        )
+        store.append_event(
+            "t_fb",
+            "run_completed",
+            {
+                "final_answer": (
+                    "Revenue rose 14.3% to $1.2M across 3 regions; see https://example.com/q4."
+                )
+            },
+        )
+        store.create_run(
+            RunStatus(
+                run_id="b_fb",
+                run_type="baseline",
+                state=RunState.COMPLETED,
+                profile="slm",
+                model="Qwen/Qwen3-8B",
+            ),
+            prompt,
+        )
+        store.append_event("b_fb", "run_completed", {"final_answer": "Growth was 14.3%."})
+
+        # Fallback comparator (comparator=None) matches SymmetricComparator cleanly!
+        app_fallback = create_observatory_app(store, comparator=None)
+        app_sym = create_observatory_app(store, comparator=SymmetricComparator())
+        with TestClient(app_fallback) as tc_fb, TestClient(app_sym) as tc_sym:
+            fb_json = tc_fb.get("/api/compare?team=t_fb&baseline=b_fb&seed=5").json()
+            sym_json = tc_sym.get("/api/compare?team=t_fb&baseline=b_fb&seed=5").json()
+            assert fb_json["report"]["team"]["unbacked_figures_count"] == 0
+            assert fb_json["report"]["team"]["unverified_urls_count"] == 0
+            assert (
+                fb_json["report"]["team"]["unbacked_figures_count"]
+                == sym_json["report"]["team"]["unbacked_figures_count"]
+            )
+            assert (
+                fb_json["report"]["team"]["unverified_urls_count"]
+                == sym_json["report"]["team"]["unverified_urls_count"]
+            )
+
+            app_js = tc_fb.get("/static/app.js").text
+            assert """.replaceAll('"', "&quot;")""" in app_js
+            assert """.replaceAll("'", "&#39;")""" in app_js
+            assert "setTimeout(" in app_js
+            assert '"peer_message"' in app_js
+            assert '"run_queued"' in app_js
+            assert '"run_started"' in app_js
+            assert '"baseline_tool_call"' in app_js
+
+        # Verify real MessageBus `peer_message` event streams cleanly over Observatory SSE!
+        bus = MessageBus("t_fb", store)
+        bus.register("lead")
+
+        async def _send_peer() -> None:
+            await asyncio.sleep(0.05)
+            await bus.send(
+                PeerEnvelope(
+                    msg_id="m_live",
+                    run_id="t_fb",
+                    from_agent="spec_1",
+                    to_agent="lead",
+                    intent=MessageIntent.SHARE_EVIDENCE,
+                    priority=4,
+                    payload="Live bus update",
+                )
+            )
+
+        sender = asyncio.create_task(_send_peer())
+        sse_lines: list[str] = []
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_fallback),
+            base_url="http://127.0.0.1",
+        ) as client:
+            async with client.stream("GET", "/api/runs/t_fb/stream?max_events=1") as resp:
+                assert resp.status_code == 200
+                async for line in resp.aiter_lines():
+                    if line:
+                        sse_lines.append(line)
+        await sender
+        assert "event: peer_message" in "\n".join(sse_lines)
+    finally:
+        store.close()

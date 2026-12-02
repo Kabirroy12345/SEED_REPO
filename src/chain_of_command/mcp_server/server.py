@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hmac
 import importlib
 import json
-import re
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+import warnings
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from chain_of_command.agents.baseline import SingleAgentBaseline
@@ -44,6 +46,11 @@ from chain_of_command.graph.models import (
     RunStatus,
 )
 from chain_of_command.llm.client import LLMClient
+from chain_of_command.observatory._shared import (
+    ensure_run_persisted,
+    read_store_events,
+    scrub_blind_output,
+)
 from chain_of_command.tools.workspace import WorkspaceTools
 
 _HTTP_BYOK_HEADERS: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
@@ -63,19 +70,8 @@ _BYOK_HEADER_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_AGENT_CHATTER_RE = re.compile(
-    r"\b(?:spec|specialist)[_\-\s]?\d+\b|\[REDACTED_OWNER\]",
-    re.IGNORECASE,
-)
-
 OrchestratorFactory = Callable[[RuntimeConfig, RunStoreProtocol], OrchestratorProtocol]
 BaselineFactory = Callable[[RuntimeConfig, RunStoreProtocol], BaselineRunnerProtocol]
-
-
-def _scrub_blind_output(text: str) -> str:
-    cleaned = _AGENT_CHATTER_RE.sub("", text)
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
-    return cleaned.strip()
 
 
 def resolve_default_orchestrator(
@@ -112,10 +108,11 @@ def resolve_default_baseline(
 
 
 class _BYOKHeaderMiddleware:
-    """Pure ASGI middleware extracting `X-LLM-*` / `X-COC-*` headers into a ContextVar."""
+    """ASGI middleware extracting `X-LLM-*` / `X-COC-*` headers and optional Bearer auth."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, bearer_token: str | None = None) -> None:
         self.app = app
+        self._bearer_token = bearer_token
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
@@ -123,12 +120,21 @@ class _BYOKHeaderMiddleware:
             return
 
         extracted: dict[str, str] = {}
+        auth_header: str = ""
         for raw_key, raw_val in scope.get("headers", ()):
             key = raw_key.decode("latin-1").strip().lower()
-            if key in _BYOK_HEADER_KEYS:
-                val = raw_val.decode("latin-1").strip()
-                if val:
-                    extracted[key] = val
+            val = raw_val.decode("latin-1").strip()
+            if key == "authorization":
+                auth_header = val
+            elif key in _BYOK_HEADER_KEYS and val:
+                extracted[key] = val
+
+        if self._bearer_token is not None:
+            expected = f"Bearer {self._bearer_token}"
+            if not auth_header or not hmac.compare_digest(auth_header, expected):
+                resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
+                await resp(scope, receive, send)
+                return
 
         token = _HTTP_BYOK_HEADERS.set(extracted or None)
         try:
@@ -139,7 +145,7 @@ class _BYOKHeaderMiddleware:
 
 @dataclass
 class ServerRuntimeState:
-    """Mutable per-server runtime state for BYOK overrides and durable async tasks."""
+    """Mutable per-server runtime state for BYOK overrides and bounded async task tracking."""
 
     base_config: RuntimeConfig
     store: RunStoreProtocol
@@ -150,6 +156,38 @@ class ServerRuntimeState:
     tasks: dict[str, asyncio.Task[RunResult]] = field(default_factory=dict)
     results: dict[str, RunResult] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
+    max_cached_results: int = 32
+
+    def record_result(self, run_id: str, result: RunResult) -> None:
+        self.results.pop(run_id, None)
+        self.results[run_id] = result
+        while len(self.results) > max(1, self.max_cached_results):
+            self.results.pop(next(iter(self.results)))
+
+    def record_error(self, run_id: str, error: str) -> None:
+        self.errors.pop(run_id, None)
+        self.errors[run_id] = error
+        while len(self.errors) > max(1, self.max_cached_results):
+            self.errors.pop(next(iter(self.errors)))
+
+    def validate_workspace_path(
+        self,
+        workspace_path: str | None,
+        resolved_cfg: RuntimeConfig,
+    ) -> Path | None:
+        """Enforce server `workspace_root` jail on caller-supplied `workspace_path`."""
+        server_root = self.base_config.workspace_root or resolved_cfg.workspace_root
+        if workspace_path is None:
+            return server_root
+        candidate = Path(workspace_path)
+        resolved_ws = candidate.resolve()
+        if server_root is not None:
+            resolved_server = server_root.resolve()
+            if not resolved_ws.is_relative_to(resolved_server):
+                raise PermissionError(
+                    f"workspace_path '{workspace_path}' escapes server workspace_root '{resolved_server}'."
+                )
+        return candidate
 
     def __post_init__(self) -> None:
         if not self.stored_overrides:
@@ -225,7 +263,7 @@ class ServerRuntimeState:
 
 def _format_run_result_output(result: RunResult, *, blind_output: bool) -> str:
     if blind_output:
-        return _scrub_blind_output(result.final_answer)
+        return scrub_blind_output(result.final_answer)
     return json.dumps(
         {
             "run_id": result.run_id,
@@ -239,45 +277,6 @@ def _format_run_result_output(result: RunResult, *, blind_output: bool) -> str:
         },
         indent=2,
     )
-
-
-def _ensure_run_persisted(
-    store: RunStoreProtocol,
-    prompt: str,
-    result: RunResult,
-) -> None:
-    if store.get_run_status(result.run_id) is None:
-        store.create_run(result.status, prompt)
-    else:
-        store.update_run_status(result.status)
-    store.save_graph_snapshot(result.snapshot)
-    existing_types = {str(e.get("type", "")) for e in _load_events(store, result.run_id)}
-    if "run_completed" not in existing_types:
-        store.append_event(
-            result.run_id,
-            "run_completed",
-            {
-                "run_type": "team",
-                "prompt": prompt,
-                "final_answer": result.final_answer,
-                "applied_patches": result.applied_patches,
-                "degraded_mode": result.degraded_mode,
-            },
-        )
-
-
-def _load_events(store: RunStoreProtocol, run_id: str) -> list[dict[str, Any]]:
-    list_events_fn = getattr(store, "list_events", None)
-    if callable(list_events_fn):
-        raw = list_events_fn(run_id)
-        if isinstance(raw, list):
-            return [item for item in raw if isinstance(item, dict)]
-    events_map = getattr(store, "events", None)
-    if isinstance(events_map, dict):
-        raw = events_map.get(run_id, [])
-        if isinstance(raw, list):
-            return [item for item in raw if isinstance(item, dict)]
-    return []
 
 
 def create_mcp_server(
@@ -344,14 +343,10 @@ def create_mcp_server(
         except Exception as exc:
             raise ToolError(f"Configuration error: {exc}") from exc
 
-        ws_arg = Path(workspace_path) if workspace_path else None
-        if cfg.workspace_root is not None and ws_arg is not None:
-            resolved_server = cfg.workspace_root.resolve()
-            resolved_ws = ws_arg.resolve()
-            if not resolved_ws.is_relative_to(resolved_server):
-                raise ToolError(
-                    f"PermissionError: workspace_path '{workspace_path}' escapes server workspace_root."
-                )
+        try:
+            ws_arg = state.validate_workspace_path(workspace_path, cfg)
+        except PermissionError as exc:
+            raise ToolError(f"PermissionError: {exc}") from exc
 
         async def _progress_cb(progress: float, phase: str) -> None:
             if ctx is not None and getattr(ctx, "_request_context", None) is not None:
@@ -365,7 +360,7 @@ def create_mcp_server(
             result = await orchestrator.run(
                 prompt,
                 run_id=run_id,
-                workspace_path=ws_arg or cfg.workspace_root,
+                workspace_path=ws_arg,
                 apply_patches=apply_patches,
                 blind_output=blind_output,
                 progress_cb=_progress_cb,
@@ -375,8 +370,18 @@ def create_mcp_server(
         except Exception as exc:
             raise ToolError(f"{type(exc).__name__}: {exc}") from exc
 
-        _ensure_run_persisted(store, prompt, result)
-        state.results[result.run_id] = result
+        ensure_run_persisted(
+            store,
+            result.run_id,
+            result.status,
+            prompt,
+            result.final_answer,
+            run_type="team",
+            applied_patches=result.applied_patches,
+            snapshot=result.snapshot,
+            extra_payload={"degraded_mode": result.degraded_mode},
+        )
+        state.record_result(result.run_id, result)
         return result
 
     @mcp.tool(
@@ -438,6 +443,9 @@ def create_mcp_server(
         }
         try:
             cfg = state.resolve_request_config(ctx=ctx, tool_args=tool_args)
+            ws_validated = state.validate_workspace_path(workspace_path, cfg)
+        except PermissionError as exc:
+            raise ToolError(f"PermissionError: {exc}") from exc
         except Exception as exc:
             raise ToolError(f"Configuration error: {exc}") from exc
 
@@ -482,18 +490,30 @@ def create_mcp_server(
                     resolved_bg = resolved_bg.model_copy(
                         update={"workspace_root": state.base_config.workspace_root}
                     )
-                ws_arg = Path(workspace_path) if workspace_path else None
+                bg_ws = state.validate_workspace_path(workspace_path, resolved_bg)
+                if ws_validated is not None and bg_ws is None:
+                    bg_ws = ws_validated
                 orchestrator = state.orchestrator_factory(resolved_bg, store)
                 res = await orchestrator.run(
                     prompt,
                     run_id=rid,
-                    workspace_path=ws_arg or resolved_bg.workspace_root,
+                    workspace_path=bg_ws,
                     apply_patches=apply_patches,
                     blind_output=blind_output,
                     progress_cb=None,
                 )
-                _ensure_run_persisted(store, prompt, res)
-                state.results[rid] = res
+                ensure_run_persisted(
+                    store,
+                    res.run_id,
+                    res.status,
+                    prompt,
+                    res.final_answer,
+                    run_type="team",
+                    applied_patches=res.applied_patches,
+                    snapshot=res.snapshot,
+                    extra_payload={"degraded_mode": res.degraded_mode},
+                )
+                state.record_result(rid, res)
                 return res
             except asyncio.CancelledError:
                 cur = store.get_run_status(rid) or pending_status
@@ -511,7 +531,7 @@ def create_mcp_server(
                 raise
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
-                state.errors[rid] = err_msg
+                state.record_error(rid, err_msg)
                 cur = store.get_run_status(rid) or pending_status
                 store.update_run_status(
                     cur.model_copy(
@@ -530,6 +550,7 @@ def create_mcp_server(
 
         task = asyncio.create_task(_runner(), name=f"coc-{rid}")
         state.tasks[rid] = task
+        task.add_done_callback(lambda _done_task, run_key=rid: state.tasks.pop(run_key, None))
         return {
             "run_id": rid,
             "state": RunState.PENDING.value,
@@ -577,8 +598,18 @@ def create_mcp_server(
 
         _prompt, final_answer, _ev, _meta = extract_run_artifacts(run_id, store)
         if blind_output:
-            return _scrub_blind_output(final_answer)
+            return scrub_blind_output(final_answer)
         snap = store.load_graph_snapshot(run_id) or GraphSnapshot(run_id=run_id)
+        events = read_store_events(store, run_id)
+        applied_patches: list[str] = [p.relative_path for p in snap.patches if p.applied]
+        degraded_mode = False
+        for evt in events:
+            payload = evt.get("payload")
+            if isinstance(payload, dict) and evt.get("type") == "run_completed":
+                if isinstance(payload.get("applied_patches"), list) and not applied_patches:
+                    applied_patches = [str(p) for p in payload["applied_patches"]]
+                if isinstance(payload.get("degraded_mode"), bool):
+                    degraded_mode = payload["degraded_mode"]
         return json.dumps(
             {
                 "run_id": run_id,
@@ -586,6 +617,8 @@ def create_mcp_server(
                 "profile": status.profile,
                 "model": status.model,
                 "final_answer": final_answer,
+                "applied_patches": applied_patches,
+                "degraded_mode": degraded_mode,
                 "snapshot_version": snap.version,
             },
             indent=2,
@@ -628,18 +661,23 @@ def create_mcp_server(
         if store.get_run_status(run_id) is None and not store.load_patch_backups(run_id):
             raise ToolError(f"Unknown run_id: '{run_id}'")
         try:
-            restored = WorkspaceTools.rollback_run_patches(run_id, store, jail_root=None)
-        except ValueError as exc:
-            if base_config.workspace_root is None:
-                raise ToolError(f"Patch rollback failed for '{run_id}': {exc}") from exc
-            try:
-                restored = WorkspaceTools.rollback_run_patches(
-                    run_id,
-                    store,
-                    jail_root=base_config.workspace_root,
-                )
-            except Exception as inner_exc:
-                raise ToolError(f"Patch rollback failed for '{run_id}': {inner_exc}") from inner_exc
+            if base_config.workspace_root is not None:
+                server_root = base_config.workspace_root.resolve()
+                target_jail = server_root
+                for evt in reversed(read_store_events(store, run_id)):
+                    if evt.get("type") == "patches_applied":
+                        payload = evt.get("payload")
+                        if isinstance(payload, dict) and payload.get("jail_root"):
+                            recorded = Path(str(payload["jail_root"])).resolve()
+                            if not recorded.is_relative_to(server_root):
+                                raise PermissionError(
+                                    f"Recorded jail_root '{recorded}' escapes server workspace_root '{server_root}'."
+                                )
+                            target_jail = recorded
+                            break
+                restored = WorkspaceTools.rollback_run_patches(run_id, store, jail_root=target_jail)
+            else:
+                restored = WorkspaceTools.rollback_run_patches(run_id, store, jail_root=None)
         except Exception as exc:
             raise ToolError(f"Patch rollback failed for '{run_id}': {exc}") from exc
         return {"run_id": run_id, "restored_paths": restored, "count": len(restored)}
@@ -708,13 +746,15 @@ def create_mcp_server(
         }
         try:
             cfg = state.resolve_request_config(ctx=ctx, tool_args=tool_args)
-            ws_arg = Path(workspace_path) if workspace_path else None
+            ws_arg = state.validate_workspace_path(workspace_path, cfg)
             runner = state.baseline_factory(cfg, store)
             res = await runner.run(
                 prompt,
-                workspace_path=ws_arg or cfg.workspace_root,
+                workspace_path=ws_arg,
                 apply_patches=apply_patches,
             )
+        except PermissionError as exc:
+            raise ToolError(f"PermissionError: {exc}") from exc
         except Exception as exc:
             raise ToolError(f"{type(exc).__name__}: {exc}") from exc
 
@@ -737,14 +777,23 @@ def create_mcp_server(
         baseline_run_id: str,
         judge_model: str | None = None,
         judge_provider: str | None = None,
+        judge_base_url: str | None = None,
         seed: int = 42,
         ctx: Context[Any, Any] | None = None,
     ) -> dict[str, Any]:
+        if judge_model and not judge_provider:
+            raise ToolError(
+                "judge_provider is required when judge_model is specified to prevent provider mismatch."
+            )
         try:
             if judge_model:
                 cfg = state.resolve_request_config(
                     ctx=ctx,
-                    tool_args={"model": judge_model, "provider": judge_provider},
+                    tool_args={
+                        "model": judge_model,
+                        "provider": judge_provider,
+                        "base_url": judge_base_url,
+                    },
                 )
                 async with LLMClient(cfg.endpoint) as judge_llm:
                     report = await comparator.compare_and_judge_runs(
@@ -844,7 +893,7 @@ def create_mcp_server(
         if store.get_run_status(run_id) is None:
             raise ResourceNotFoundError(f"Run '{run_id}' not found.")
         snap = store.load_graph_snapshot(run_id)
-        events = _load_events(store, run_id)
+        events = read_store_events(store, run_id)
         audit_events = [
             e
             for e in events
@@ -894,15 +943,35 @@ def create_streamable_http_app(
     stateless_http: bool = True,
     streamable_http_path: str = "/mcp",
     transport_security: TransportSecuritySettings | None = None,
+    allowed_hosts: Sequence[str] | None = None,
+    bearer_token: str | None = None,
 ) -> Starlette:
     """Build Streamable HTTP Starlette app wrapped in ASGI BYOK header middleware."""
+    effective_security = transport_security
+    if effective_security is None and allowed_hosts:
+        effective_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=list(allowed_hosts),
+        )
+    if (
+        host not in {"127.0.0.1", "localhost", "::1"}
+        and effective_security is None
+        and not bearer_token
+    ):
+        warnings.warn(
+            f"Binding Streamable HTTP MCP server to non-loopback host '{host}' without "
+            "allowed_hosts or bearer_token exposes /mcp without Host validation or auth.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
     starlette_app = mcp.streamable_http_app(
         streamable_http_path=streamable_http_path,
         stateless_http=stateless_http,
         host=host,
-        transport_security=transport_security,
+        transport_security=effective_security,
     )
-    starlette_app.add_middleware(_BYOKHeaderMiddleware)
+    starlette_app.add_middleware(_BYOKHeaderMiddleware, bearer_token=bearer_token)
     return starlette_app
 
 

@@ -225,3 +225,49 @@ def test_cli_eval_fault_injection_json(tmp_path: Path, capsys: pytest.CaptureFix
     payload = json.loads(capsys.readouterr().out)
     assert payload["fault_injection"]["passed"] is True
     assert payload["fault_injection"]["caught_cases"] == 4
+
+
+@pytest.mark.asyncio
+async def test_eval_real_baseline_succeeds_when_team_config_has_workspace_root(
+    tmp_path: Path,
+) -> None:
+    from chain_of_command.agents.baseline import SingleAgentBaseline
+
+    other_root = tmp_path / "configured_server_root"
+    other_root.mkdir()
+    cfg = resolve_config(
+        env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"},
+        tool_args={"workspace_root": str(other_root)},
+    )
+    store = RunStore(tmp_path / "real_eval.db")
+    base_llm = FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "tool": "read_file",
+                    "args": {"path": "incident.log", "start_line": 1, "end_line": 20},
+                }
+            ),
+            json.dumps(
+                {"final_answer": "[KNOWLEDGE_GAP] Inspected incident.log in cloned fixture."}
+            ),
+        ]
+    )
+    try:
+        summary = await run_5_world_eval(
+            store,
+            team_config=cfg,
+            orchestrator_factory=lambda c, s: _MutatingTeamStub(c, s),  # type: ignore[arg-type,return-value] # reason: RunStore satisfies RunStoreProtocol
+            baseline_factory=lambda c, s: SingleAgentBaseline(c, s, llm_client=base_llm),
+            world_ids=["world3_outage"],
+        )
+        assert summary.worlds_count == 1
+        assert summary.baseline_contradiction_rate is None
+        assert len(base_llm.calls) == 2
+        base_status = store.get_run_status(summary.results[0].baseline_run_id)
+        base_snap = store.load_graph_snapshot(summary.results[0].baseline_run_id)
+        assert base_status is not None and base_status.state == RunState.COMPLETED
+        assert base_snap is not None and len(base_snap.evidence) >= 1
+        assert summary.results[0].baseline_metrics.gap_markers >= 1
+    finally:
+        store.close()

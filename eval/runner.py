@@ -14,7 +14,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
-from chain_of_command.agents.baseline import SingleAgentBaseline
 from chain_of_command.config import RuntimeConfig, resolve_config
 from chain_of_command.contracts import (
     BaselineRunnerProtocol,
@@ -24,10 +23,8 @@ from chain_of_command.contracts import (
 )
 from chain_of_command.eval.metrics import SymmetricComparator
 from chain_of_command.graph.models import (
-    BaselineResult,
     EdgeType,
     ProseAuditMetrics,
-    RunResult,
     StrictModel,
 )
 from chain_of_command.graph.store import RunStore
@@ -36,6 +33,7 @@ from chain_of_command.mcp_server.server import (
     resolve_default_baseline,
     resolve_default_orchestrator,
 )
+from chain_of_command.observatory._shared import ensure_run_persisted
 
 WORLDS_DIR = Path(__file__).resolve().parent / "worlds"
 DEFAULT_PROMPTS_PATH = WORLDS_DIR / "prompts.json"
@@ -82,7 +80,7 @@ class EvalSummary(StrictModel):
     team_unsupported_rate: float = 0.0
     baseline_unsupported_rate: float = 0.0
     team_contradiction_rate: float = 0.0
-    baseline_contradiction_rate: float = 0.0
+    baseline_contradiction_rate: float | None = None
     team_gap_rate: float = 0.0
     baseline_gap_rate: float = 0.0
     avg_team_latency_sec: float = 0.0
@@ -115,63 +113,6 @@ def clone_world_fixture(
     dst = scratch_root / f"{fixture_name}_{uuid.uuid4().hex[:8]}"
     shutil.copytree(src, dst)
     return dst
-
-
-def _ensure_team_persisted(store: RunStoreProtocol, prompt: str, res: RunResult) -> None:
-    if store.get_run_status(res.run_id) is None:
-        store.create_run(res.status, prompt)
-    else:
-        store.update_run_status(res.status)
-    store.save_graph_snapshot(res.snapshot)
-    list_fn = getattr(store, "list_events", None)
-    has_completed = False
-    if callable(list_fn):
-        evts = list_fn(res.run_id)
-        if isinstance(evts, list):
-            has_completed = any(
-                isinstance(e, dict) and e.get("type") == "run_completed" for e in evts
-            )
-    if not has_completed:
-        store.append_event(
-            res.run_id,
-            "run_completed",
-            {
-                "run_type": "team",
-                "prompt": prompt,
-                "final_answer": res.final_answer,
-                "applied_patches": res.applied_patches,
-            },
-        )
-
-
-def _ensure_baseline_persisted(
-    store: RunStoreProtocol,
-    prompt: str,
-    res: BaselineResult,
-) -> None:
-    if store.get_run_status(res.run_id) is None:
-        store.create_run(res.status, prompt)
-    else:
-        store.update_run_status(res.status)
-    list_fn = getattr(store, "list_events", None)
-    has_completed = False
-    if callable(list_fn):
-        evts = list_fn(res.run_id)
-        if isinstance(evts, list):
-            has_completed = any(
-                isinstance(e, dict) and e.get("type") == "run_completed" for e in evts
-            )
-    if not has_completed:
-        store.append_event(
-            res.run_id,
-            "run_completed",
-            {
-                "run_type": "baseline",
-                "prompt": prompt,
-                "final_answer": res.final_answer,
-                "applied_patches": res.applied_patches,
-            },
-        )
 
 
 def format_eval_markdown(summary: EvalSummary) -> str:
@@ -247,6 +188,8 @@ async def run_5_world_eval(
     try:
         with tempfile.TemporaryDirectory(prefix="coc_eval_") as tmp_str:
             tmp_root = Path(tmp_str)
+            run_t_cfg = t_cfg.model_copy(update={"workspace_root": tmp_root})
+            run_b_cfg = b_cfg.model_copy(update={"workspace_root": tmp_root})
             for idx, world in enumerate(worlds):
                 team_ws = clone_world_fixture(
                     world.fixture_dir,
@@ -262,7 +205,7 @@ async def run_5_world_eval(
                 team_run_id = f"eval_team_{world.world_id}_{uuid.uuid4().hex[:6]}"
                 base_run_id = f"eval_base_{world.world_id}_{uuid.uuid4().hex[:6]}"
 
-                team_runner = team_fn(t_cfg, active_store)
+                team_runner = team_fn(run_t_cfg, active_store)
                 team_res = await team_runner.run(
                     world.prompt,
                     run_id=team_run_id,
@@ -270,16 +213,33 @@ async def run_5_world_eval(
                     apply_patches=True,
                     blind_output=True,
                 )
-                _ensure_team_persisted(active_store, world.prompt, team_res)
+                ensure_run_persisted(
+                    active_store,
+                    team_res.run_id,
+                    team_res.status,
+                    world.prompt,
+                    team_res.final_answer,
+                    run_type="team",
+                    applied_patches=team_res.applied_patches,
+                    snapshot=team_res.snapshot,
+                )
 
-                base_runner = base_fn(b_cfg, active_store)
+                base_runner = base_fn(run_b_cfg, active_store)
                 base_res = await base_runner.run(
                     world.prompt,
                     run_id=base_run_id,
                     workspace_path=base_ws,
                     apply_patches=True,
                 )
-                _ensure_baseline_persisted(active_store, world.prompt, base_res)
+                ensure_run_persisted(
+                    active_store,
+                    base_res.run_id,
+                    base_res.status,
+                    world.prompt,
+                    base_res.final_answer,
+                    run_type="baseline",
+                    applied_patches=base_res.applied_patches,
+                )
 
                 report = await comparator.compare_and_judge_runs(
                     team_run_id,
@@ -329,7 +289,7 @@ async def run_5_world_eval(
             team_unsupported_rate=round(team_unbacked / max(1, team_figs), 4) if n else 0.0,
             baseline_unsupported_rate=round(base_unbacked / max(1, base_figs), 4) if n else 0.0,
             team_contradiction_rate=round(team_contradictions / max(1, n), 4) if n else 0.0,
-            baseline_contradiction_rate=0.0,
+            baseline_contradiction_rate=None,
             team_gap_rate=round(team_gaps / max(1, n), 4) if n else 0.0,
             baseline_gap_rate=round(base_gaps / max(1, n), 4) if n else 0.0,
             avg_team_latency_sec=round(
@@ -364,10 +324,6 @@ async def run_5_world_eval(
             await owned_judge.aclose()
         if owns_store and isinstance(active_store, RunStore):
             active_store.close()
-
-
-def make_default_baseline_factory() -> BaseFactory:
-    return lambda cfg, st: SingleAgentBaseline(cfg, st)
 
 
 __all__ = [

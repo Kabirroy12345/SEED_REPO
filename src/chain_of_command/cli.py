@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -77,6 +78,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Enable stateless Streamable HTTP compatibility (2026-07-28)",
     )
+    p_serve.add_argument(
+        "--allowed-host",
+        action="append",
+        dest="allowed_hosts",
+        default=None,
+        help="Explicit Host header allowlist for HTTP transport (repeatable)",
+    )
+    p_serve.add_argument(
+        "--auth-token",
+        default=None,
+        help="Optional Bearer token protecting HTTP /mcp requests (or COC_HTTP_AUTH_TOKEN)",
+    )
     _add_runtime_flags(p_serve)
 
     p_run = sub.add_parser("run", help="Run a single task directly from CLI")
@@ -123,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--goliath-base-url", default=None, help="Optional Goliath base URL")
     p_eval.add_argument("--judge-model", default=None, help="Optional blind A/B judge model")
     p_eval.add_argument("--judge-provider", default=None, help="Optional blind judge provider")
+    p_eval.add_argument("--judge-base-url", default=None, help="Optional blind judge base URL")
     p_eval.add_argument("--output-dir", default=None, help="Directory for JSON/Markdown scorecards")
     p_eval.add_argument("--json", action="store_true", help="Emit JSON output")
     _add_runtime_flags(p_eval)
@@ -168,10 +182,13 @@ async def _serve_async(args: argparse.Namespace) -> int:
         if args.transport == "stdio":
             tasks.append(asyncio.create_task(mcp.run_stdio_async(), name="coc-mcp-stdio"))
         else:
+            auth_token = args.auth_token or os.environ.get("COC_HTTP_AUTH_TOKEN") or None
             http_app = create_streamable_http_app(
                 mcp,
                 host=args.host,
                 stateless_http=bool(args.stateless),
+                allowed_hosts=args.allowed_hosts,
+                bearer_token=auth_token,
             )
             mcp_config = uvicorn.Config(
                 http_app,
@@ -241,6 +258,32 @@ async def _ui_async(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _build_eval_subconfig(
+    base_cfg: Any,
+    *,
+    provider: str | None,
+    model: str | None,
+    base_url: str | None,
+) -> Any | None:
+    if not model:
+        return None
+    target_provider = provider or base_cfg.endpoint.provider
+    same_provider = target_provider == base_cfg.endpoint.provider
+    effective_base_url = (
+        base_url
+        if base_url is not None
+        else (base_cfg.endpoint.base_url if same_provider else None)
+    )
+    tool_args: dict[str, Any] = {
+        "provider": target_provider,
+        "model": model,
+        "base_url": effective_base_url,
+    }
+    if same_provider and base_cfg.endpoint.api_key:
+        tool_args["api_key"] = base_cfg.endpoint.api_key
+    return resolve_config(tool_args=tool_args)
+
+
 async def _eval_async(args: argparse.Namespace) -> int:
     from eval.fault_injection.suite import run_fault_injection_suite
     from eval.runner import format_eval_markdown, run_5_world_eval
@@ -267,26 +310,17 @@ async def _eval_async(args: argparse.Namespace) -> int:
                 )
 
         if run_worlds:
-            goliath_cfg = (
-                resolve_config(
-                    tool_args={
-                        "provider": args.goliath_provider or cfg.endpoint.provider,
-                        "model": args.goliath_model,
-                        "base_url": args.goliath_base_url,
-                    }
-                )
-                if args.goliath_model
-                else None
+            goliath_cfg = _build_eval_subconfig(
+                cfg,
+                provider=args.goliath_provider,
+                model=args.goliath_model,
+                base_url=args.goliath_base_url,
             )
-            judge_cfg = (
-                resolve_config(
-                    tool_args={
-                        "provider": args.judge_provider or cfg.endpoint.provider,
-                        "model": args.judge_model,
-                    }
-                )
-                if args.judge_model
-                else None
+            judge_cfg = _build_eval_subconfig(
+                cfg,
+                provider=args.judge_provider,
+                model=args.judge_model,
+                base_url=args.judge_base_url,
             )
             summary = await run_5_world_eval(
                 store,

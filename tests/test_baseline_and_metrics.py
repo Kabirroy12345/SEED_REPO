@@ -373,3 +373,43 @@ async def test_baseline_offline_web_rejection_and_staged_patch_no_apply(tmp_path
         assert len(tool_msgs) == 1
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_baseline_max_turns_never_exceeds_budget(tmp_path: Path) -> None:
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "max_turns.db")
+    try:
+        # Even if model emits a tool request on final turn, llm_calls must stay <= max_turns.
+        llm = FakeLLMClient(
+            [
+                json.dumps({"tool": "python_sandbox", "args": {"code": "print(42)"}}),
+                json.dumps({"final_answer": "Should never execute a second LLM call."}),
+            ]
+        )
+        baseline = SingleAgentBaseline(cfg, store, llm_client=llm, max_turns=1)
+        res = await baseline.run("Compute something cleanly.", run_id="base_turn1")
+        assert len(llm.calls) == 1
+        assert res.status.llm_calls == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_blind_judge_regex_fallback_negation_and_dual_mention_safe() -> None:
+    from chain_of_command.eval.metrics import _parse_judge_payload
+
+    negated = "Response A is less accurate than Response B. Therefore Response B is superior."
+    choice, _rationale = _parse_judge_payload(negated, None)
+    assert choice == "TIE"
+
+    explicit = "Both were reviewed.\nFinal Winner: B\nMore concise."
+    choice_b, _ = _parse_judge_payload(explicit, None)
+    assert choice_b == "B"
+
+    comp = SymmetricComparator()
+    judge = FakeLLMClient([negated])
+    seeds = [(s, comp.build_anonymized_pair("T", "B", seed=s)[0]) for s in range(20)]
+    seed_team_first = next(s for s, m in seeds if m["A"] == "team")
+    winner, _ = await comp.blind_judge("Prompt", "Team", "Base", judge, seed=seed_team_first)
+    assert winner == "tie"

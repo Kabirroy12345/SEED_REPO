@@ -5,6 +5,7 @@ const state = {
   scadgFilter: "ALL",
   commsIntent: "ALL",
   sse: null,
+  reloadTimer: null,
   compareData: null,
   revealed: false,
 };
@@ -41,7 +42,9 @@ function escapeHtml(raw) {
   return String(raw ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 async function fetchJSON(url) {
@@ -51,6 +54,10 @@ async function fetchJSON(url) {
 }
 
 function connectSSE(runId) {
+  if (state.reloadTimer) {
+    clearTimeout(state.reloadTimer);
+    state.reloadTimer = null;
+  }
   if (state.sse) {
     state.sse.close();
     state.sse = null;
@@ -69,16 +76,32 @@ function connectSSE(runId) {
     badge.textContent = "Reconnecting...";
     badge.className = "pill";
   };
-  const onEvent = () => loadRunDetail(runId);
+  const onEvent = () => {
+    if (state.reloadTimer) {
+      clearTimeout(state.reloadTimer);
+    }
+    state.reloadTimer = setTimeout(() => {
+      state.reloadTimer = null;
+      loadRunDetail(runId);
+    }, 150);
+  };
   source.onmessage = onEvent;
   for (const evt of [
     "snapshot_sync",
+    "run_queued",
+    "run_started",
+    "plan_compiled",
     "node_committed",
     "atms_invalidation",
+    "peer_message",
+    "rework_dispatched",
+    "baseline_tool_call",
+    "patches_applied",
+    "patches_rolled_back",
+    "synthesis_completed",
     "run_completed",
     "run_failed",
     "run_cancelled",
-    "patches_applied",
   ]) {
     source.addEventListener(evt, onEvent);
   }

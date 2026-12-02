@@ -15,7 +15,14 @@ from typing import Any, Literal
 from chain_of_command.agents.constitution import is_universal_unit_constant
 from chain_of_command.agents.det_gate import ExtractedQuantity, NumericMatcher
 from chain_of_command.contracts import LLMClientProtocol, RunStoreProtocol
-from chain_of_command.graph.models import ComparisonReport, GraphSnapshot, ProseAuditMetrics
+from chain_of_command.graph.models import ComparisonReport, ProseAuditMetrics
+from chain_of_command.observatory._shared import (
+    extract_verified_evidence_texts,
+    read_final_answer,
+    read_store_events,
+    read_store_prompt,
+    scrub_blind_output,
+)
 
 _ASSUMPTION_MARKER_RE = re.compile(
     r"(?:\[(?:EXPLICIT_)?ASSUMPTION\]|\[CONDITIONAL(?:_BRANCH)?\]|"
@@ -35,39 +42,6 @@ _GAP_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
-_AGENT_LEAK_SCRUB_RE = re.compile(
-    r"\b(?:spec|specialist|worker)[_\-\s]?\d+\b|\[REDACTED_OWNER\]",
-    re.IGNORECASE,
-)
-
-
-def _read_store_events(store: RunStoreProtocol, run_id: str) -> list[dict[str, Any]]:
-    list_events_fn = getattr(store, "list_events", None)
-    if callable(list_events_fn):
-        raw = list_events_fn(run_id)
-        if isinstance(raw, list):
-            return [item for item in raw if isinstance(item, dict)]
-    events_map = getattr(store, "events", None)
-    if isinstance(events_map, dict):
-        raw = events_map.get(run_id, [])
-        if isinstance(raw, list):
-            return [item for item in raw if isinstance(item, dict)]
-    return []
-
-
-def _read_store_prompt(store: RunStoreProtocol, run_id: str) -> str | None:
-    get_prompt_fn = getattr(store, "get_run_prompt", None)
-    if callable(get_prompt_fn):
-        res = get_prompt_fn(run_id)
-        if isinstance(res, str) and res:
-            return res
-    prompts_map = getattr(store, "prompts", None)
-    if isinstance(prompts_map, dict):
-        res = prompts_map.get(run_id)
-        if isinstance(res, str) and res:
-            return res
-    return None
-
 
 def extract_run_artifacts(
     run_id: str,
@@ -78,11 +52,11 @@ def extract_run_artifacts(
     if status is None:
         raise ValueError(f"Run '{run_id}' not found in RunStore.")
 
-    events = _read_store_events(store, run_id)
+    events = read_store_events(store, run_id)
     snapshot = store.load_graph_snapshot(run_id)
 
-    prompt = _read_store_prompt(store, run_id) or ""
-    final_answer = ""
+    prompt = read_store_prompt(store, run_id, events, snapshot)
+    final_answer = read_final_answer(events)
     applied_patches_count = 0
     event_latency_sec: float | None = None
 
@@ -91,11 +65,7 @@ def extract_run_artifacts(
         payload = evt.get("payload")
         if not isinstance(payload, dict):
             continue
-        if not prompt and isinstance(payload.get("prompt"), str) and payload["prompt"]:
-            prompt = payload["prompt"]
         if etype in {"run_completed", "synthesis_completed", "final_answer"}:
-            if isinstance(payload.get("final_answer"), str):
-                final_answer = payload["final_answer"]
             if isinstance(payload.get("applied_patches"), list):
                 applied_patches_count = len(payload["applied_patches"])
             if isinstance(payload.get("latency_sec"), int | float):
@@ -103,26 +73,15 @@ def extract_run_artifacts(
         elif etype == "patches_applied" and isinstance(payload.get("paths"), list):
             applied_patches_count = max(applied_patches_count, len(payload["paths"]))
 
-    if snapshot is not None:
-        if not prompt and snapshot.prompt_facts:
-            prompt = "\n".join(pf.quote for pf in snapshot.prompt_facts if pf.quote)
-        if applied_patches_count == 0 and snapshot.patches:
-            applied_patches_count = sum(1 for p in snapshot.patches if p.applied)
+    if snapshot is not None and applied_patches_count == 0 and snapshot.patches:
+        applied_patches_count = sum(1 for p in snapshot.patches if p.applied)
 
     if applied_patches_count == 0:
         backups = store.load_patch_backups(run_id)
         if backups:
             applied_patches_count = len({b.relative_path for b in backups})
 
-    evidence_texts: list[str] = []
-    if snapshot is not None:
-        for ev in snapshot.evidence:
-            if not ev.verified:
-                continue
-            if ev.quote_or_stdout:
-                evidence_texts.append(ev.quote_or_stdout)
-            if ev.url:
-                evidence_texts.append(ev.url)
+    evidence_texts = extract_verified_evidence_texts(snapshot)
 
     latency_sec = 0.0
     if status.finished_at is not None:
@@ -161,10 +120,20 @@ def _parse_judge_payload(
             return "TIE", rationale or "Blind judge scored A and B as tied."
 
     upper = text.strip().upper()
-    if re.search(r"\bWINNER\s*[:=]\s*A\b|\bRESPONSE\s+A\b", upper):
-        return "A", text.strip()[:400]
-    if re.search(r"\bWINNER\s*[:=]\s*B\b|\bRESPONSE\s+B\b", upper):
-        return "B", text.strip()[:400]
+    explicit = re.findall(
+        r"\b(?:FINAL\s+)?(?:WINNER|VERDICT|CHOICE)\s*[:=]\s*(?:RESPONSE\s+)?(A|B|TIE)\b",
+        upper,
+    )
+    distinct = set(explicit)
+    if len(distinct) == 1:
+        choice = explicit[-1]
+        if choice == "A":
+            return "A", text.strip()[:400]
+        if choice == "B":
+            return "B", text.strip()[:400]
+        return "TIE", text.strip()[:400]
+
+    # Never infer winner from free-form prose mentioning both Response A and Response B.
     return "TIE", text.strip()[:400] or "Unable to parse decisive preference; scored as tie."
 
 
@@ -277,8 +246,8 @@ class SymmetricComparator:
     ) -> tuple[dict[str, str], str, str]:
         """Randomly assign `(team_text, baseline_text)` to anonymized `(Response A, Response B)`."""
         rng = random.Random(seed)
-        team_clean = _AGENT_LEAK_SCRUB_RE.sub("", team_text).strip()
-        base_clean = _AGENT_LEAK_SCRUB_RE.sub("", baseline_text).strip()
+        team_clean = scrub_blind_output(team_text)
+        base_clean = scrub_blind_output(baseline_text)
         if rng.random() < 0.5:
             return {"A": "team", "B": "baseline"}, team_clean, base_clean
         return {"A": "baseline", "B": "team"}, base_clean, team_clean
@@ -383,13 +352,42 @@ class SymmetricComparator:
         dual_order: bool = False,
     ) -> ComparisonReport:
         """Compute symmetric comparison metrics and optionally execute the blind A/B judge."""
-        report = self.compare_runs(team_run_id, baseline_run_id, store)
-        team_prompt, team_text, _, _ = extract_run_artifacts(team_run_id, store)
-        base_prompt, base_text, _, _ = extract_run_artifacts(baseline_run_id, store)
+        team_prompt, team_text, team_evidence, team_meta = extract_run_artifacts(team_run_id, store)
+        base_prompt, base_text, base_evidence, base_meta = extract_run_artifacts(
+            baseline_run_id, store
+        )
+
+        team_metrics = self.analyze_prose(
+            team_prompt or base_prompt,
+            team_text,
+            team_evidence,
+            run_id=team_run_id,
+            llm_calls=team_meta.llm_calls,
+            input_tokens=team_meta.input_tokens,
+            output_tokens=team_meta.output_tokens,
+            latency_sec=team_meta.latency_sec,
+            applied_patches_count=team_meta.applied_patches_count,
+        )
+        base_metrics = self.analyze_prose(
+            base_prompt or team_prompt,
+            base_text,
+            base_evidence,
+            run_id=baseline_run_id,
+            llm_calls=base_meta.llm_calls,
+            input_tokens=base_meta.input_tokens,
+            output_tokens=base_meta.output_tokens,
+            latency_sec=base_meta.latency_sec,
+            applied_patches_count=base_meta.applied_patches_count,
+        )
         label_mapping, _, _ = self.build_anonymized_pair(team_text, base_text, seed=seed)
+        report = ComparisonReport(
+            team=team_metrics,
+            baseline=base_metrics,
+            label_mapping=label_mapping,
+        )
 
         if judge_llm is None:
-            return report.model_copy(update={"label_mapping": label_mapping})
+            return report
 
         winner, rationale = await self.blind_judge(
             team_prompt or base_prompt,
@@ -403,24 +401,8 @@ class SymmetricComparator:
             update={
                 "blind_winner": winner,
                 "judge_rationale": rationale,
-                "label_mapping": label_mapping,
             }
         )
-
-
-def _snapshot_metrics_summary(snapshot: GraphSnapshot | None) -> dict[str, int]:
-    if snapshot is None:
-        return {}
-    return {
-        "prompt_facts": len(snapshot.prompt_facts),
-        "evidence": len(snapshot.evidence),
-        "figures": len(snapshot.figures),
-        "assumptions": len(snapshot.assumptions),
-        "claims": len(snapshot.claims),
-        "decisions": len(snapshot.decisions),
-        "constraints": len(snapshot.constraints),
-        "rejections": len(snapshot.rejections),
-    }
 
 
 __all__ = [

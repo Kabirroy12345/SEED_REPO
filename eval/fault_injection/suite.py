@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -591,11 +590,8 @@ async def _run_case_4_unanswerable_datum(
 
 async def run_fault_injection_suite(
     store: RunStoreProtocol,
-    *,
-    orchestrator_factory: Callable[..., Any] | None = None,
 ) -> FaultReport:
     """Run all 4 seeded adversarial fault scenarios offline and return `FaultReport`."""
-    _ = orchestrator_factory  # Reserved hook when exercising full RunOrchestrator fault traps
     sandbox = PythonSandbox(timeout_sec=15, rss_limit_mb=512, vmem_limit_mb=1536)
     matcher = NumericMatcher()
 
