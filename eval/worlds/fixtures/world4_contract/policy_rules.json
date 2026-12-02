@@ -1,0 +1,9 @@
+{
+  "allowed_regions": ["EU-Central", "US-East"],
+  "prohibited_regions": ["APAC-Singapore"],
+  "max_breach_notification_hours": 24,
+  "required_tls_min": "1.2",
+  "required_at_rest_cipher": "AES-256",
+  "subprocessor_prior_written_consent_required": true,
+  "minimum_vendor_liability_cap_usd": 2000000
+}

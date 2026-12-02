@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chain of Command — Live Observatory</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">CoC</span>
+        <div>
+          <h1>Chain of Command Observatory</h1>
+          <p class="subtitle">SCADG Shared State · Verification Loops · Symmetric Blind A/B</p>
+        </div>
+      </div>
+      <div class="topbar-controls">
+        <span id="sse-badge" class="pill pill-muted">Idle</span>
+        <button id="refresh-btn" class="btn btn-secondary" type="button">Refresh</button>
+        <button id="theme-toggle" class="btn btn-secondary" type="button">Light Mode</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <h2>Runs</h2>
+          <span id="runs-count" class="count-badge">0</span>
+        </div>
+        <div id="runs-list" class="runs-list"></div>
+      </aside>
+
+      <main class="main-panel">
+        <section id="run-header-card" class="summary-strip">
+          <div class="metric-card">
+            <span class="metric-label">Active Run</span>
+            <strong id="meta-run-id">—</strong>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">State / Phase</span>
+            <strong id="meta-state">—</strong>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Profile / Model</span>
+            <strong id="meta-model">—</strong>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">LLM Calls / Tokens</span>
+            <strong id="meta-tokens">—</strong>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">SCADG Nodes</span>
+            <strong id="meta-nodes">—</strong>
+          </div>
+        </section>
+
+        <nav class="view-tabs" role="tablist">
+          <button class="tab-btn active" data-view="dag" type="button">1. Command DAG</button>
+          <button class="tab-btn" data-view="scadg" type="button">2. SCADG Explorer</button>
+          <button class="tab-btn" data-view="comms" type="button">3. P2P Comms Stream</button>
+          <button class="tab-btn" data-view="rework" type="button">4. Verification &amp; Rework</button>
+          <button class="tab-btn" data-view="compare" type="button">5. Blind A/B Scorecard</button>
+        </nav>
+
+        <!-- View 1: Command DAG -->
+        <section id="view-dag" class="view-panel active" aria-label="Command DAG View">
+          <div class="panel-header">
+            <div>
+              <h2>Command DAG &amp; Verification Barriers</h2>
+              <p class="muted">Live specialist lanes, dependency edges, rework cycles, and ATMS STALE cascades.</p>
+            </div>
+            <div class="legend-row">
+              <span class="legend-chip status-PENDING">PENDING</span>
+              <span class="legend-chip status-RUNNING">RUNNING</span>
+              <span class="legend-chip status-AUDITING">AUDITING</span>
+              <span class="legend-chip status-REWORK">REWORK</span>
+              <span class="legend-chip status-STALE">STALE</span>
+              <span class="legend-chip status-VERIFIED">VERIFIED</span>
+            </div>
+          </div>
+          <div class="split-grid">
+            <div class="svg-stage">
+              <svg id="dag-svg" viewBox="0 0 920 420" preserveAspectRatio="xMidYMid meet"></svg>
+            </div>
+            <aside class="inspector-drawer" id="dag-inspector">
+              <h3>Task Inspector</h3>
+              <p class="muted">Click any DAG task node to inspect meta-skill, checklists, and rework state.</p>
+            </aside>
+          </div>
+        </section>
+
+        <!-- View 2: SCADG Graph Explorer -->
+        <section id="view-scadg" class="view-panel" aria-label="SCADG Graph Explorer">
+          <div class="panel-header">
+            <div>
+              <h2>SCADG Fact-Assumption-Decision Graph</h2>
+              <p class="muted">Color-coded by epistemic tier and provenance status with Python/Z3 proof inspection.</p>
+            </div>
+            <div class="filter-row" id="scadg-filters">
+              <button class="filter-chip active" data-kind="ALL" type="button">All</button>
+              <button class="filter-chip" data-kind="PROMPT_FACT" type="button">Prompt Facts</button>
+              <button class="filter-chip" data-kind="EVIDENCE" type="button">Evidence</button>
+              <button class="filter-chip" data-kind="FIGURE" type="button">Figures</button>
+              <button class="filter-chip" data-kind="ASSUMPTION" type="button">Assumptions</button>
+              <button class="filter-chip" data-kind="CLAIM" type="button">Claims</button>
+              <button class="filter-chip" data-kind="DECISION" type="button">Decisions</button>
+              <button class="filter-chip" data-kind="CONSTRAINT" type="button">Constraints</button>
+            </div>
+          </div>
+          <div class="split-grid">
+            <div class="svg-stage">
+              <svg id="scadg-svg" viewBox="0 0 920 460" preserveAspectRatio="xMidYMid meet"></svg>
+            </div>
+            <aside class="inspector-drawer" id="scadg-inspector">
+              <h3>Node Provenance &amp; Proof</h3>
+              <p class="muted">Click any SCADG node to view source spans, units/denominators, and sandbox stdout.</p>
+            </aside>
+          </div>
+        </section>
+
+        <!-- View 3: P2P Comms Stream -->
+        <section id="view-comms" class="view-panel" aria-label="Peer-to-Peer Comms Stream">
+          <div class="panel-header">
+            <div>
+              <h2>Peer-to-Peer Actor Mailbox Stream</h2>
+              <p class="muted">Typed hop-bounded envelopes between Lead, Specialists, and Auditors.</p>
+            </div>
+            <select id="comms-intent-filter" class="select-input">
+              <option value="ALL">All Intents</option>
+              <option value="INVALIDATION">INVALIDATION</option>
+              <option value="FLAG_CONFLICT">FLAG_CONFLICT</option>
+              <option value="REWORK_TICKET">REWORK_TICKET</option>
+              <option value="SHARE_CONSTRAINT">SHARE_CONSTRAINT</option>
+              <option value="SHARE_EVIDENCE">SHARE_EVIDENCE</option>
+              <option value="QUERY_PEER">QUERY_PEER</option>
+              <option value="ANSWER_PEER">ANSWER_PEER</option>
+              <option value="ESCALATE_LEAD">ESCALATE_LEAD</option>
+            </select>
+          </div>
+          <div id="comms-timeline" class="timeline-list"></div>
+        </section>
+
+        <!-- View 4: Verification & Rework Diff Inspector -->
+        <section id="view-rework" class="view-panel" aria-label="Verification and Rework Diff Inspector">
+          <div class="panel-header">
+            <div>
+              <h2>Verification, Rework &amp; Patch Inspector</h2>
+              <p class="muted">Stage 3A deterministic catches, Stage 3B blind tickets, Conformal Back-Off, and staged patches.</p>
+            </div>
+          </div>
+          <div class="two-col-cards">
+            <div class="card">
+              <h3>Rejection Tickets &amp; Audit Events</h3>
+              <div id="tickets-list" class="stack-list"></div>
+            </div>
+            <div class="card">
+              <h3>Workspace Patches &amp; Backups</h3>
+              <div id="patches-list" class="stack-list"></div>
+            </div>
+          </div>
+          <div class="card" style="margin-top: 1rem;">
+            <h3>Final Answer &amp; Event Log</h3>
+            <pre id="final-answer-box" class="code-box">Select a run to view final prose output.</pre>
+          </div>
+        </section>
+
+        <!-- View 5: Symmetric Blind A/B Scorecard -->
+        <section id="view-compare" class="view-panel" aria-label="Symmetric Blind A/B Scorecard">
+          <div class="panel-header">
+            <div>
+              <h2>Symmetric Blind A/B &amp; David-vs-Goliath Scorecard</h2>
+              <p class="muted">Identical post-hoc prose auditing on both responses with randomized blind presentation.</p>
+            </div>
+          </div>
+          <div class="compare-toolbar">
+            <label>Team Run:
+              <select id="compare-team-select" class="select-input"></select>
+            </label>
+            <label>Baseline Run:
+              <select id="compare-base-select" class="select-input"></select>
+            </label>
+            <button id="compare-run-btn" class="btn btn-primary" type="button">Compare Blind</button>
+            <button id="reveal-toggle-btn" class="btn btn-secondary" type="button">Reveal Identities</button>
+          </div>
+          <div id="compare-metrics-grid" class="compare-grid"></div>
+          <div class="two-col-cards" style="margin-top: 1rem;">
+            <div class="card">
+              <h3 id="label-a-title">Response A (Hidden)</h3>
+              <pre id="response-a-box" class="code-box">Run comparison to inspect Response A.</pre>
+            </div>
+            <div class="card">
+              <h3 id="label-b-title">Response B (Hidden)</h3>
+              <pre id="response-b-box" class="code-box">Run comparison to inspect Response B.</pre>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

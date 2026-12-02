@@ -1,0 +1,415 @@
+"""Tests for Task 10: Fair SingleAgentBaseline and SymmetricComparator (`eval/metrics.py`)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from chain_of_command.agents.baseline import SingleAgentBaseline
+from chain_of_command.config import resolve_config
+from chain_of_command.contracts import BaselineRunnerProtocol, ComparatorProtocol
+from chain_of_command.eval.metrics import SymmetricComparator
+from chain_of_command.graph.models import (
+    ClaimNode,
+    EpistemicTier,
+    EvidenceNode,
+    EvidenceSourceType,
+    FigureNode,
+    FigureOrigin,
+    GraphSnapshot,
+    RunState,
+    RunStatus,
+)
+from chain_of_command.graph.store import RunStore
+from tests.fakes import FakeLLMClient
+
+
+def test_task10_classes_satisfy_frozen_protocols(tmp_path: Path) -> None:
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "proto.db")
+    try:
+        baseline = SingleAgentBaseline(cfg, store)
+        comparator = SymmetricComparator()
+        assert isinstance(baseline, BaselineRunnerProtocol)
+        assert isinstance(comparator, ComparatorProtocol)
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_single_agent_baseline_react_tools_sandbox_and_patch_apply(tmp_path: Path) -> None:
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir()
+    data_file = ws_dir / "budget.txt"
+    data_file.write_text("base_cost=75000\nextra_cost=50000\n", encoding="utf-8")
+
+    cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "COC_LLM_MODEL": "gpt-4.1-mini",
+            "OPENAI_API_KEY": "sk-test",
+        }
+    )
+    store = RunStore(tmp_path / "baseline.db")
+    try:
+        llm = FakeLLMClient(
+            [
+                json.dumps({"tool": "list_files", "args": {}}),
+                json.dumps(
+                    {
+                        "tool": "read_file",
+                        "args": {"path": "budget.txt", "start_line": 1, "end_line": 10},
+                    }
+                ),
+                json.dumps({"tool": "python_sandbox", "args": {"code": "print(75000 + 50000)"}}),
+                json.dumps(
+                    {
+                        "tool": "stage_file_edit",
+                        "args": {
+                            "path": "summary.txt",
+                            "new_content": "total=125000\n",
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "final_answer": (
+                            "Total cost is $125,000 from base $75,000 plus $50,000. "
+                            "[KNOWLEDGE_GAP] Future tax rates are not provided."
+                        )
+                    }
+                ),
+            ]
+        )
+        baseline = SingleAgentBaseline(cfg, store, llm_client=llm, max_turns=8)
+        result = await baseline.run(
+            "Read budget.txt, compute total cost, and write summary.txt.",
+            run_id="base_run_1",
+            workspace_path=ws_dir,
+            apply_patches=True,
+        )
+
+        assert result.run_id == "base_run_1"
+        assert result.status.run_type == "baseline"
+        assert result.status.state == RunState.COMPLETED
+        assert result.status.llm_calls == 5
+        assert "$125,000" in result.final_answer
+        assert result.applied_patches == ["summary.txt"]
+        assert (ws_dir / "summary.txt").read_text(encoding="utf-8") == "total=125000\n"
+
+        source_types = {e.source_type for e in result.evidence}
+        assert EvidenceSourceType.FILE in source_types
+        assert EvidenceSourceType.PYTHON_SANDBOX in source_types
+
+        stored_status = store.get_run_status("base_run_1")
+        assert stored_status is not None
+        assert stored_status.run_type == "baseline"
+        assert stored_status.state == RunState.COMPLETED
+
+        # apply_patches=False leaves workspace disk untouched
+        llm_stage_only = FakeLLMClient(
+            [
+                json.dumps(
+                    {
+                        "tool": "stage_file_edit",
+                        "args": {"path": "summary.txt", "new_content": "SHOULD_NOT_APPLY\n"},
+                    }
+                ),
+                json.dumps({"final_answer": "Staged only."}),
+            ]
+        )
+        b2 = SingleAgentBaseline(cfg, store, llm_client=llm_stage_only)
+        res2 = await b2.run(
+            "Stage update without applying.",
+            run_id="base_stage_only",
+            workspace_path=ws_dir,
+            apply_patches=False,
+        )
+        assert res2.applied_patches == []
+        assert (ws_dir / "summary.txt").read_text(encoding="utf-8") == "total=125000\n"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_baseline_cancellation_persists_cancelled_status(tmp_path: Path) -> None:
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "cancel.db")
+
+    class _SlowLLM(FakeLLMClient):
+        async def complete(self, messages, **kwargs):  # type: ignore[override] # reason: test stub
+            await asyncio.sleep(5)
+            return await super().complete(messages, **kwargs)
+
+    try:
+        baseline = SingleAgentBaseline(cfg, store, llm_client=_SlowLLM())
+        task = asyncio.create_task(baseline.run("Slow prompt", run_id="base_cancel"))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        st = store.get_run_status("base_cancel")
+        assert st is not None
+        assert st.state == RunState.CANCELLED
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_symmetric_comparator_avoids_scadg_privilege_and_maps_blind_judge(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "compare.db")
+    try:
+        prompt = "Revenue grew fourteen percent to $1.2 million. External benchmark is unknown."
+        # Team run has internal SCADG FigureNode(88%) that is NOT backed by prompt or EvidenceNode!
+        # SymmetricComparator MUST inspect BOTH outputs strictly against prompt + EvidenceNodes only.
+        store.create_run(
+            RunStatus(
+                run_id="team_1",
+                run_type="team",
+                state=RunState.COMPLETED,
+                profile="slm",
+                model="Qwen/Qwen3-8B",
+                llm_calls=4,
+                input_tokens=200,
+                output_tokens=80,
+            ),
+            prompt,
+        )
+        store.save_graph_snapshot(
+            GraphSnapshot(
+                run_id="team_1",
+                evidence=[
+                    EvidenceNode(
+                        id="E1",
+                        source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                        locator="sandbox://1",
+                        quote_or_stdout="14.285714%",
+                    )
+                ],
+                figures=[
+                    FigureNode(
+                        id="F_internal_only",
+                        entity="x",
+                        metric="secret_gain",
+                        value=88.0,
+                        raw_text="88%",
+                        unit="%",
+                        origin=FigureOrigin.COMPUTED,
+                        source_ids=["E_missing"],
+                    )
+                ],
+                claims=[
+                    ClaimNode(
+                        id="C_internal",
+                        text="Internal claim",
+                        epistemic_tier=EpistemicTier.COMPUTED,
+                        owner_agent="spec_1",
+                    )
+                ],
+            )
+        )
+        store.append_event(
+            "team_1",
+            "run_completed",
+            {
+                "final_answer": (
+                    "Revenue reached $1,200,000 (14% growth, 14.3% margin), with an unbacked 88% claim. "
+                    "[KNOWLEDGE_GAP] External benchmark missing."
+                )
+            },
+        )
+
+        store.create_run(
+            RunStatus(
+                run_id="base_1",
+                run_type="baseline",
+                state=RunState.COMPLETED,
+                profile="slm",
+                model="Qwen/Qwen3-8B",
+                llm_calls=2,
+                input_tokens=120,
+                output_tokens=60,
+            ),
+            prompt,
+        )
+        store.save_graph_snapshot(
+            GraphSnapshot(
+                run_id="base_1",
+                evidence=[
+                    EvidenceNode(
+                        id="E_b1",
+                        source_type=EvidenceSourceType.WEB_SEARCH,
+                        locator="ddg://q",
+                        url="https://verified.example.org/doc",
+                        quote_or_stdout="Verified URL https://verified.example.org/doc",
+                    )
+                ],
+            )
+        )
+        store.append_event(
+            "base_1",
+            "run_completed",
+            {
+                "final_answer": (
+                    "Revenue reached $1,200,000 (14% growth). "
+                    "See https://forged.example.invalid/report and 34.7% lift."
+                )
+            },
+        )
+
+        comp = SymmetricComparator()
+        report = comp.compare_runs("team_1", "base_1", store)
+
+        # Team's $1,200,000, 14%, and 14.3% (half-ULP of 14.285714%) match; ONLY 88% is unbacked!
+        assert report.team.unbacked_figures == ["88%"]
+        assert report.team.unbacked_figures_count == 1
+        assert report.team.gap_markers >= 1
+
+        # Baseline's 34.7% is unbacked AND forged URL is flagged
+        assert report.baseline.unbacked_figures == ["34.7%"]
+        assert report.baseline.unverified_urls_count == 1
+        assert report.baseline.gap_markers == 0
+
+        # Test blind_judge seed randomization & mapping back to team / baseline / tie
+        seeds = [
+            (s, comp.build_anonymized_pair("TeamText", "BaseText", seed=s)[0]) for s in range(20)
+        ]
+        seed_team_first = next(s for s, m in seeds if m["A"] == "team")
+        seed_base_first = next(s for s, m in seeds if m["A"] == "baseline")
+
+        # When Response A == team and judge picks "A" -> winner is "team"
+        judge_pick_a = FakeLLMClient([json.dumps({"winner": "A", "rationale": "Better grounded."})])
+        winner1, rat1 = await comp.blind_judge(
+            prompt, "TeamText spec_1", "BaseText", judge_pick_a, seed=seed_team_first
+        )
+        assert winner1 == "team"
+        assert "Better grounded" in rat1
+        # Verify worker identity scrubbed before sending to judge
+        assert "spec_1" not in judge_pick_a.calls[0]["messages"][1]["content"]
+
+        # When Response A == baseline and judge picks "A" -> winner is "baseline"
+        judge_pick_a2 = FakeLLMClient([json.dumps({"winner": "A", "rationale": "Clearer."})])
+        winner2, _ = await comp.blind_judge(
+            prompt, "TeamText", "BaseText", judge_pick_a2, seed=seed_base_first
+        )
+        assert winner2 == "baseline"
+
+        # Tie verdict
+        judge_tie = FakeLLMClient([json.dumps({"winner": "TIE", "rationale": "Equivalent."})])
+        winner3, _ = await comp.blind_judge(prompt, "TeamText", "BaseText", judge_tie, seed=42)
+        assert winner3 == "tie"
+
+        # Dual-order position-bias check: bias toward Response A in both orders cancels to "tie"
+        biased_judge = FakeLLMClient(
+            [
+                json.dumps({"winner": "A", "rationale": "First shown is better."}),
+                json.dumps({"winner": "A", "rationale": "First shown is better."}),
+            ]
+        )
+        winner_biased, rationale_biased = await comp.blind_judge(
+            prompt, "TeamText", "BaseText", biased_judge, seed=seed_team_first, dual_order=True
+        )
+        assert winner_biased == "tie"
+        assert "Pass1" in rationale_biased and "Pass2" in rationale_biased
+
+        # Dual-order agreement when Team wins in both flipped orders
+        consistent_judge = FakeLLMClient(
+            [
+                json.dumps({"winner": "A", "rationale": "Team grounded."}),
+                json.dumps({"winner": "B", "rationale": "Team still grounded when swapped."}),
+            ]
+        )
+        winner_team, _ = await comp.blind_judge(
+            prompt, "TeamText", "BaseText", consistent_judge, seed=seed_team_first, dual_order=True
+        )
+        assert winner_team == "team"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_baseline_offline_web_rejection_and_staged_patch_no_apply(tmp_path: Path) -> None:
+    ws_dir = tmp_path / "ws_stage"
+    ws_dir.mkdir()
+    target = ws_dir / "config.json"
+    target.write_text('{"timeout_ms": 500}\n', encoding="utf-8")
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    assert cfg.enable_web_search is False
+    store = RunStore(tmp_path / "base_stage.db")
+    try:
+        llm = FakeLLMClient(
+            [
+                json.dumps({"tool": "search_files", "args": {"pattern": "timeout_ms"}}),
+                json.dumps({"tool": "web_search", "args": {"query": "live docs"}}),
+                json.dumps(
+                    {
+                        "tool": "stage_file_edit",
+                        "args": {"path": "config.json", "new_content": '{"timeout_ms": 1500}\n'},
+                    }
+                ),
+                json.dumps({"final_answer": "Found timeout_ms=500; staged 1500ms patch only."}),
+            ]
+        )
+        baseline = SingleAgentBaseline(cfg, store, llm_client=llm, max_turns=6)
+        res = await baseline.run(
+            "Inspect timeout_ms and propose patch without applying.",
+            run_id="base_no_apply",
+            workspace_path=ws_dir,
+            apply_patches=False,
+        )
+        assert res.applied_patches == []
+        # Disk remains untouched when apply_patches=False
+        assert target.read_text(encoding="utf-8") == '{"timeout_ms": 500}\n'
+        snap = store.load_graph_snapshot("base_no_apply")
+        assert snap is not None and len(snap.patches) == 1 and snap.patches[0].applied is False
+        # Confirm offline web_search produced Tool error in observed message history
+        tool_msgs = [m["content"] for m in llm.calls[2]["messages"] if "Tool error" in m["content"]]
+        assert len(tool_msgs) == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_baseline_max_turns_never_exceeds_budget(tmp_path: Path) -> None:
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "max_turns.db")
+    try:
+        # Even if model emits a tool request on final turn, llm_calls must stay <= max_turns.
+        llm = FakeLLMClient(
+            [
+                json.dumps({"tool": "python_sandbox", "args": {"code": "print(42)"}}),
+                json.dumps({"final_answer": "Should never execute a second LLM call."}),
+            ]
+        )
+        baseline = SingleAgentBaseline(cfg, store, llm_client=llm, max_turns=1)
+        res = await baseline.run("Compute something cleanly.", run_id="base_turn1")
+        assert len(llm.calls) == 1
+        assert res.status.llm_calls == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_blind_judge_regex_fallback_negation_and_dual_mention_safe() -> None:
+    from chain_of_command.eval.metrics import _parse_judge_payload
+
+    negated = "Response A is less accurate than Response B. Therefore Response B is superior."
+    choice, _rationale = _parse_judge_payload(negated, None)
+    assert choice == "TIE"
+
+    explicit = "Both were reviewed.\nFinal Winner: B\nMore concise."
+    choice_b, _ = _parse_judge_payload(explicit, None)
+    assert choice_b == "B"
+
+    comp = SymmetricComparator()
+    judge = FakeLLMClient([negated])
+    seeds = [(s, comp.build_anonymized_pair("T", "B", seed=s)[0]) for s in range(20)]
+    seed_team_first = next(s for s, m in seeds if m["A"] == "team")
+    winner, _ = await comp.blind_judge("Prompt", "Team", "Base", judge, seed=seed_team_first)
+    assert winner == "tie"

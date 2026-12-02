@@ -1,0 +1,408 @@
+"""Unhandicapped fair single-agent baseline runner implementing `BaselineRunnerProtocol`.
+
+Owned by Lane 3 (Tejas). Uses the exact same model endpoint, temperatures, workspace
+jail, Python/SymPy/Z3 sandbox, and opt-in web tools as the multi-agent Team runner.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from chain_of_command.config import RuntimeConfig
+from chain_of_command.contracts import LLMClientProtocol, RunStoreProtocol
+from chain_of_command.graph.models import (
+    BaselineResult,
+    GraphDelta,
+    PromptFactNode,
+    RunState,
+    RunStatus,
+)
+from chain_of_command.graph.scadg import SCADGEngine
+from chain_of_command.llm.client import LLMClient
+from chain_of_command.llm.parser import extract_thought_and_payload
+from chain_of_command.tools.sandbox import PythonSandbox
+from chain_of_command.tools.web_search import WebTools
+from chain_of_command.tools.workspace import WorkspaceTools
+
+_BASELINE_SYSTEM_PROMPT = (
+    "You are an autonomous analytical problem solver operating in an offline-first workspace.\n"
+    "Rules:\n"
+    "1. Ground every empirical figure, date, ratio, and URL in the user prompt, workspace files, "
+    "Python/SymPy/Z3 sandbox stdout, or enabled web tool results. Never fabricate statistics or URLs.\n"
+    "2. Perform calculations and constraint checks in `python_sandbox` rather than mentally.\n"
+    "3. Explicitly state assumptions with sensitivity thresholds and mark missing external facts as knowledge gaps.\n"
+    "\n"
+    "Tool protocol (ReAct):\n"
+    "To call a tool, respond ONLY with JSON:\n"
+    '{"tool": "<tool_name>", "args": {<arguments>}}\n'
+    "Available tools:\n"
+    "- list_files: {} (when workspace is configured)\n"
+    '- read_file: {"path": "...", "start_line": 1, "end_line": 200}\n'
+    '- search_files: {"pattern": "..."}\n'
+    '- stage_file_edit: {"path": "...", "new_content": "..."}\n'
+    '- python_sandbox: {"code": "..."}\n'
+    "{web_tools_doc}"
+    "\n"
+    'When ready to deliver the final response, respond with JSON {"final_answer": "..."} '
+    "or provide your complete, well-structured final response directly."
+)
+
+
+class SingleAgentBaseline:
+    """Unhandicapped single-agent ReAct baseline sharing identical model & tool capabilities."""
+
+    def __init__(
+        self,
+        config: RuntimeConfig,
+        store: RunStoreProtocol,
+        *,
+        llm_client: LLMClientProtocol | None = None,
+        max_turns: int = 10,
+        web_tools_factory: Callable[[RuntimeConfig], WebTools] | None = None,
+    ) -> None:
+        self._config = config
+        self._store = store
+        self._injected_llm = llm_client
+        self._max_turns = max(1, max_turns)
+        self._web_tools_factory = web_tools_factory
+
+    def _build_system_prompt(self, *, workspace_enabled: bool, web_enabled: bool) -> str:
+        web_doc = (
+            '- web_search: {"query": "..."}\n- web_fetch: {"url": "..."}\n'
+            if web_enabled
+            else "(Web tools are disabled in offline-first mode.)\n"
+        )
+        ws_note = (
+            ""
+            if workspace_enabled
+            else "\n(No workspace directory is mounted; workspace file tools are disabled.)"
+        )
+        return _BASELINE_SYSTEM_PROMPT.replace("{web_tools_doc}", web_doc) + ws_note
+
+    async def _dispatch_tool(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        ws: WorkspaceTools,
+        sandbox: PythonSandbox,
+        web: WebTools,
+        scadg: SCADGEngine,
+    ) -> str:
+        try:
+            if tool_name == "list_files":
+                files = ws.list_files()
+                return json.dumps({"files": files[:200], "total": len(files)})
+            if tool_name == "read_file":
+                path = str(args.get("path", ""))
+                start_line = int(args.get("start_line", 1) or 1)
+                end_line = int(args.get("end_line", 200) or 200)
+                ev, excerpt = ws.read_file(path, start_line=start_line, end_line=end_line)
+                await ws.flush_pending_commits()
+                return f"[Evidence {ev.id} | {ev.locator}]\n{excerpt}"
+            if tool_name == "search_files":
+                pattern = str(args.get("pattern", ""))
+                hits = ws.search_files(pattern)
+                return json.dumps({"matches": hits[:100]})
+            if tool_name == "stage_file_edit":
+                path = str(args.get("path", ""))
+                new_content = str(args.get("new_content", ""))
+                patch = ws.stage_file_edit("baseline", path, new_content)
+                return json.dumps(
+                    {
+                        "staged": True,
+                        "patch_id": patch.patch_id,
+                        "relative_path": patch.relative_path,
+                    }
+                )
+            if tool_name == "python_sandbox":
+                code = str(args.get("code", ""))
+                ev, res = await sandbox.execute(code, scadg, "baseline", ro_workspace=ws.jail_root)
+                return json.dumps(
+                    {
+                        "evidence_id": ev.id,
+                        "ok": res.ok,
+                        "stdout": res.stdout,
+                        "stderr": res.stderr,
+                        "error": res.error,
+                    }
+                )
+            if tool_name == "web_search":
+                query = str(args.get("query", ""))
+                ev, text = await web.web_search(query, scadg)
+                return f"[Evidence {ev.id}]\n{text}"
+            if tool_name == "web_fetch":
+                url = str(args.get("url", ""))
+                ev, text = await web.web_fetch(url, scadg)
+                return f"[Evidence {ev.id} | {ev.url}]\n{text}"
+            return f"Error: unknown tool '{tool_name}'."
+        except Exception as exc:
+            return f"Tool error ({tool_name}): {type(exc).__name__}: {exc}"
+
+    async def run(
+        self,
+        prompt: str,
+        *,
+        run_id: str | None = None,
+        workspace_path: Path | None = None,
+        apply_patches: bool = True,
+    ) -> BaselineResult:
+        """Execute a fair multi-turn single-agent baseline run and persist telemetry in `RunStore`."""
+        rid = run_id or f"base_{uuid.uuid4().hex[:12]}"
+        started_wall = time.monotonic()
+        started_at = datetime.now(UTC)
+
+        status = RunStatus(
+            run_id=rid,
+            run_type="baseline",
+            state=RunState.RUNNING,
+            profile=self._config.profile.name,
+            model=self._config.endpoint.model,
+            progress=0.05,
+            phase="initializing",
+            started_at=started_at,
+        )
+        self._store.create_run(status, prompt)
+        self._store.append_event(
+            rid,
+            "run_started",
+            {
+                "run_type": "baseline",
+                "model": self._config.endpoint.model,
+                "profile": self._config.profile.name,
+            },
+        )
+
+        scadg = SCADGEngine(rid, store=self._store)
+        await scadg.commit_delta(
+            GraphDelta(
+                agent_id="baseline",
+                task_id="intake",
+                prompt_facts=[
+                    PromptFactNode(
+                        id="P1",
+                        quote=prompt,
+                        span_start=0,
+                        span_end=len(prompt),
+                    )
+                ],
+            )
+        )
+
+        ws = WorkspaceTools(
+            jail_root=workspace_path,
+            scadg=scadg,
+            owner_globs=None,
+            run_id=rid,
+            server_workspace_root=self._config.workspace_root,
+            default_agent_id="baseline",
+        )
+        sandbox = PythonSandbox.from_profile(
+            self._config.profile,
+            timeout_sec=self._config.sandbox_timeout_sec,
+        )
+        web = (
+            self._web_tools_factory(self._config)
+            if self._web_tools_factory is not None
+            else WebTools(
+                enabled=self._config.enable_web_search,
+                provider=self._config.web_search_provider,
+                agent_id="baseline",
+            )
+        )
+
+        owns_client = self._injected_llm is None
+        llm: LLMClientProtocol = (
+            self._injected_llm
+            if self._injected_llm is not None
+            else LLMClient(self._config.endpoint)
+        )
+
+        llm_calls = 0
+        input_tokens = 0
+        output_tokens = 0
+        final_answer = ""
+        applied_patches: list[str] = []
+
+        messages: list[dict[str, str]] = [
+            {
+                "role": "system",
+                "content": (
+                    self._build_system_prompt(
+                        workspace_enabled=ws.jail_root is not None,
+                        web_enabled=self._config.enable_web_search,
+                    )
+                    + (
+                        "\nTool call budget is closed for this single-turn run; "
+                        "deliver your complete final answer directly."
+                        if self._max_turns == 1
+                        else ""
+                    )
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ]
+
+        try:
+            for turn in range(self._max_turns):
+                tools_allowed = turn < self._max_turns - 1
+                progress = round(min(0.85, 0.1 + 0.75 * ((turn + 1) / self._max_turns)), 3)
+                status = status.model_copy(
+                    update={
+                        "progress": progress,
+                        "phase": f"turn_{turn + 1}",
+                        "llm_calls": llm_calls,
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
+                    }
+                )
+                self._store.update_run_status(status)
+
+                resp = await llm.complete(
+                    messages,
+                    temperature=0.2,
+                    max_tokens=self._config.profile.max_output_tokens_reasoning,
+                )
+                llm_calls += 1
+                input_tokens += resp.input_tokens
+                output_tokens += resp.output_tokens
+
+                parsed = extract_thought_and_payload(resp)
+                payload = parsed.payload if isinstance(parsed.payload, dict) else None
+
+                if (
+                    tools_allowed
+                    and payload
+                    and isinstance(payload.get("tool"), str)
+                    and payload["tool"].strip()
+                ):
+                    tool_name = payload["tool"].strip()
+                    raw_args = payload.get("args") or payload.get("arguments") or {}
+                    tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+
+                    self._store.append_event(
+                        rid,
+                        "baseline_tool_call",
+                        {"turn": turn + 1, "tool": tool_name, "args": list(tool_args.keys())},
+                    )
+                    observation = await self._dispatch_tool(
+                        tool_name,
+                        tool_args,
+                        ws=ws,
+                        sandbox=sandbox,
+                        web=web,
+                        scadg=scadg,
+                    )
+                    messages.append({"role": "assistant", "content": resp.text or parsed.reasoning})
+                    next_is_final = (turn + 1) >= (self._max_turns - 1)
+                    suffix = (
+                        "\n\nFinal turn reached: do not call further tools. "
+                        "Provide your complete final answer now."
+                        if next_is_final
+                        else ""
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": f"TOOL_RESULT ({tool_name}):\n{observation}{suffix}",
+                        }
+                    )
+                    continue
+
+                if payload and "final_answer" in payload:
+                    final_answer = str(payload["final_answer"]).strip()
+                else:
+                    final_answer = (resp.text or parsed.reasoning).strip()
+                break
+
+            await ws.flush_pending_commits()
+            if apply_patches and ws.staged_patches:
+                applied_patches = await ws.apply_run_patches(rid, self._store)
+
+            snap = scadg.get_snapshot()
+            if ws.staged_patches:
+                snap = snap.model_copy(update={"patches": ws.staged_patches})
+            self._store.save_graph_snapshot(snap)
+
+            finished_at = datetime.now(UTC)
+            latency_sec = round(time.monotonic() - started_wall, 4)
+            final_status = status.model_copy(
+                update={
+                    "state": RunState.COMPLETED,
+                    "progress": 1.0,
+                    "phase": "completed",
+                    "llm_calls": llm_calls,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "finished_at": finished_at,
+                }
+            )
+            self._store.update_run_status(final_status)
+            self._store.append_event(
+                rid,
+                "run_completed",
+                {
+                    "run_type": "baseline",
+                    "prompt": prompt,
+                    "final_answer": final_answer,
+                    "applied_patches": applied_patches,
+                    "latency_sec": latency_sec,
+                    "evidence_count": len(snap.evidence),
+                },
+            )
+            return BaselineResult(
+                run_id=rid,
+                status=final_status,
+                final_answer=final_answer,
+                evidence=list(snap.evidence),
+                applied_patches=applied_patches,
+            )
+        except asyncio.CancelledError:
+            cancel_status = status.model_copy(
+                update={
+                    "state": RunState.CANCELLED,
+                    "phase": "cancelled",
+                    "llm_calls": llm_calls,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "finished_at": datetime.now(UTC),
+                    "error": "Baseline run cancelled",
+                }
+            )
+            self._store.update_run_status(cancel_status)
+            self._store.append_event(rid, "run_cancelled", {"run_type": "baseline"})
+            raise
+        except Exception as exc:
+            fail_status = status.model_copy(
+                update={
+                    "state": RunState.FAILED,
+                    "phase": "failed",
+                    "llm_calls": llm_calls,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "finished_at": datetime.now(UTC),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            self._store.update_run_status(fail_status)
+            self._store.append_event(
+                rid,
+                "run_failed",
+                {"run_type": "baseline", "error": fail_status.error},
+            )
+            raise
+        finally:
+            ws.cleanup_overlays()
+            sandbox.cleanup_all()
+            if owns_client and isinstance(llm, LLMClient):
+                await llm.aclose()
+
+
+__all__ = ["SingleAgentBaseline"]

@@ -1,0 +1,713 @@
+"""Agents-free shared store, blind-output scrubbing, and symmetric quantity helpers.
+
+Owned by Lane 3 (Tejas). Lives inside `chain_of_command.observatory` with zero
+imports from `agents`, `scheduler`, `tools`, or `llm` so `import-linter` keeps
+the Observatory read-only isolation contract intact while sharing identical logic
+with `eval/metrics.py`, `eval/runner.py`, and `mcp_server/server.py`.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+from chain_of_command.contracts import RunStoreProtocol
+from chain_of_command.graph.models import GraphSnapshot, RunStatus, StrictModel
+
+AGENT_LEAK_SCRUB_RE = re.compile(
+    r"\b(?:spec|specialist|worker)[_\-\s]?\d+\b|\[REDACTED_OWNER\]",
+    re.IGNORECASE,
+)
+
+
+def scrub_blind_output(text: str) -> str:
+    """Strip internal worker/specialist identifiers and condense horizontal spacing."""
+    cleaned = AGENT_LEAK_SCRUB_RE.sub("", text)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def read_store_events(store: RunStoreProtocol, run_id: str) -> list[dict[str, Any]]:
+    """Read immutable event records from `RunStoreProtocol` or in-memory test fakes."""
+    list_events_fn = getattr(store, "list_events", None)
+    if callable(list_events_fn):
+        raw = list_events_fn(run_id)
+        if isinstance(raw, list):
+            return [item for item in raw if isinstance(item, dict)]
+    events_map = getattr(store, "events", None)
+    if isinstance(events_map, dict):
+        raw = events_map.get(run_id, [])
+        if isinstance(raw, list):
+            return [item for item in raw if isinstance(item, dict)]
+    return []
+
+
+def read_store_prompt(
+    store: RunStoreProtocol,
+    run_id: str,
+    events: list[dict[str, Any]] | None = None,
+    snapshot: GraphSnapshot | None = None,
+) -> str:
+    """Resolve user prompt from RunStore metadata, events, or prompt-fact fallback."""
+    get_prompt_fn = getattr(store, "get_run_prompt", None)
+    if callable(get_prompt_fn):
+        res = get_prompt_fn(run_id)
+        if isinstance(res, str) and res:
+            return res
+    prompts_map = getattr(store, "prompts", None)
+    if isinstance(prompts_map, dict):
+        res = prompts_map.get(run_id)
+        if isinstance(res, str) and res:
+            return res
+    for evt in events or ():
+        payload = evt.get("payload")
+        if (
+            isinstance(payload, dict)
+            and isinstance(payload.get("prompt"), str)
+            and payload["prompt"]
+        ):
+            return payload["prompt"]
+    if snapshot is not None and snapshot.prompt_facts:
+        return "\n".join(pf.quote for pf in snapshot.prompt_facts if pf.quote)
+    return ""
+
+
+def read_final_answer(events: list[dict[str, Any]]) -> str:
+    """Extract the latest emitted `final_answer` from run events."""
+    final_answer = ""
+    for evt in events:
+        etype = str(evt.get("type", ""))
+        payload = evt.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if etype in {"run_completed", "synthesis_completed", "final_answer"} and isinstance(
+            payload.get("final_answer"), str
+        ):
+            final_answer = payload["final_answer"]
+    return final_answer
+
+
+def extract_verified_evidence_texts(snapshot: GraphSnapshot | None) -> list[str]:
+    """Collect both stdout/quote snippets and URLs from verified `EvidenceNode`s."""
+    evidence_texts: list[str] = []
+    if snapshot is None:
+        return evidence_texts
+    for ev in snapshot.evidence:
+        if not ev.verified:
+            continue
+        if ev.quote_or_stdout:
+            evidence_texts.append(ev.quote_or_stdout)
+        if ev.url:
+            evidence_texts.append(ev.url)
+    return evidence_texts
+
+
+def ensure_run_persisted(
+    store: RunStoreProtocol,
+    run_id: str,
+    status: RunStatus,
+    prompt: str,
+    final_answer: str,
+    *,
+    run_type: str,
+    applied_patches: list[str] | None = None,
+    snapshot: GraphSnapshot | None = None,
+    extra_payload: dict[str, Any] | None = None,
+) -> None:
+    """Ensure run status, optional snapshot, and `run_completed` event exist in `store`."""
+    if store.get_run_status(run_id) is None:
+        store.create_run(status, prompt)
+    else:
+        store.update_run_status(status)
+    if snapshot is not None:
+        store.save_graph_snapshot(snapshot)
+    existing_types = {str(e.get("type", "")) for e in read_store_events(store, run_id)}
+    if "run_completed" not in existing_types:
+        payload: dict[str, Any] = {
+            "run_type": run_type,
+            "prompt": prompt,
+            "final_answer": final_answer,
+            "applied_patches": list(applied_patches or ()),
+        }
+        if extra_payload:
+            payload.update(extra_payload)
+        store.append_event(run_id, "run_completed", payload)
+
+
+# ---------------------------------------------------------------------------
+# Agents-free lightweight prose matcher aligned with `det_gate.NumericMatcher`
+# ---------------------------------------------------------------------------
+
+_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\},;]+", re.IGNORECASE)
+_NODE_REF_RE = re.compile(r"\[?@[PEFACDK][A-Za-z0-9_\-]*\]?")
+
+_STRUCTURAL_ID_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:phase|step|stage|section|option|tier|layer|level|wave|cycle|part|"
+        r"table|figure|fig\.?|appendix|item|rule|task|branch|track|chapter|clause|"
+        r"article|art\.?|criterion|pillar)\s+\d+(?:\.\d+)*[A-Za-z]?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:HTTP[/\s]?|HTTPS[/\s]?|ISO[-\s]?|RFC[-\s]?|IEEE[-\s]?|CVE-\d{4}-|SOC[-\s]?|"
+        r"SHA-?|UTF-?|IPv|TLS\s+|OAuth\s+|SQL-?|WCAG\s+|ANSI[-\s]?|FIPS[-\s]?|"
+        r"NIST[-\s]?SP\s+|EC|S)\d+(?:[\.\-/]\d+)*\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bQ[1-4](?:\s*[-–—]\s*Q[1-4])?\b", re.IGNORECASE),
+    re.compile(r"\bv\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9\.]+)?\b"),
+    re.compile(r"\b\d+\.\d+\.\d+\b"),
+    re.compile(r"(?m)^\s*\d+[\.\)]\s+"),
+    re.compile(r"\b\d+(?:st|nd|rd|th)\b", re.IGNORECASE),
+    re.compile(
+        r"(?<![\$€£¥\.\d\-])\b(?:1[0-2]|[1-9])\b"
+        r"(?!(?:\s*%|\s*percent|\s*(?:k|m|b|t|thousand|million|billion|trillion)\b|"
+        r"\s*(?:usd|eur|gbp|jpy|ms|sec|s|min|hr|hrs|hours?|days?|weeks?|months?|years?|"
+        r"kg|g|mg|ml|l|gb|mb|kb|tb|mw|kw|bps)\b))"
+        r"\s+(?:[A-Za-z\-]+\s+){0,2}"
+        r"(?:steps?|risks?|options?|phases?|stages?|criteria|pillars?|tracks?|layers?|"
+        r"recommendations?|scenarios?|factors?|categories|category|branches?|priorities|"
+        r"priority|controls?|safeguards?|hypotheses|gaps?|assumptions?|trade-?offs?|"
+        r"constraints?|findings?|actions?|sections?|deliverables?|milestones?|objectives?|"
+        r"principles?|components?|dimensions?|reasons?|alternatives?|approaches?|issues?|"
+        r"items?|themes?|checks?|gates?|auditors?|modes?|levels?|tiers?|rules?|paths?|"
+        r"points?|questions?|areas?|goals?|tasks?)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_SCALE_MAP: dict[str, float] = {
+    "k": 1e3,
+    "thousand": 1e3,
+    "m": 1e6,
+    "mm": 1e6,
+    "mn": 1e6,
+    "million": 1e6,
+    "b": 1e9,
+    "bn": 1e9,
+    "billion": 1e9,
+    "t": 1e12,
+    "tn": 1e12,
+    "trillion": 1e12,
+}
+
+_CURRENCY_SYMBOL_MAP: dict[str, str] = {"$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY"}
+_CURRENCY_CODES: frozenset[str] = frozenset(
+    {"USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "INR"}
+)
+_WORD_ONES: dict[str, int] = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+}
+_WORD_TENS: dict[str, int] = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+
+_UNIVERSAL_UNIT_PAIRS: tuple[tuple[float, frozenset[str]], ...] = (
+    (
+        60.0,
+        frozenset({"s", "sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes"}),
+    ),
+    (24.0, frozenset({"h", "hr", "hrs", "hour", "hours"})),
+    (7.0, frozenset({"d", "day", "days"})),
+    (365.0, frozenset({"d", "day", "days"})),
+    (366.0, frozenset({"d", "day", "days"})),
+    (365.25, frozenset({"d", "day", "days"})),
+    (52.0, frozenset({"wk", "wks", "week", "weeks"})),
+    (12.0, frozenset({"mo", "mos", "month", "months"})),
+    (8760.0, frozenset({"h", "hr", "hrs", "hour", "hours"})),
+    (86400.0, frozenset({"s", "sec", "secs", "second", "seconds"})),
+    (3600.0, frozenset({"s", "sec", "secs", "second", "seconds"})),
+    (1024.0, frozenset({"b", "byte", "bytes", "kb", "mb", "gb"})),
+    (8.0, frozenset({"bit", "bits"})),
+    (360.0, frozenset({"deg", "degree", "degrees", "°"})),
+    (180.0, frozenset({"deg", "degree", "degrees", "°"})),
+    (90.0, frozenset({"deg", "degree", "degrees", "°"})),
+    (273.15, frozenset({"k", "kelvin"})),
+    (9.80665, frozenset({"m/s2", "m/s^2"})),
+)
+
+_APPROX_PREFIX_RE = r"(?:(?:~|≈|approx\.?\s*|approximately\s+|roughly\s+|about\s+|around\s+))?"
+_ISO_DATE_RE = re.compile(
+    r"\b(?P<y>(?:19|20)\d{2})-(?P<m>0[1-9]|1[0-2])-(?P<d>0[1-9]|[12]\d|3[01])\b"
+)
+_RATIO_RE = re.compile(
+    r"(?<![A-Za-z\d:])\b(?P<a>\d+(?:\.\d+)?)\s*:\s*(?P<b>\d+(?:\.\d+)?)\b(?![\d:])"
+)
+_CURRENCY_NUM_RE = re.compile(
+    _APPROX_PREFIX_RE
+    + r"(?:(?<![A-Za-z\d])(?P<neg>-)\s*)?"
+    + r"(?:(?P<sym>[\$€£¥])\s*|(?P<code>USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)\s+)"
+    + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    + r"(?:\s*(?P<scale>thousand|million|billion|trillion|[KMBT]\b))?",
+    re.IGNORECASE,
+)
+_NUM_UNIT_RE = re.compile(
+    _APPROX_PREFIX_RE
+    + r"(?<![A-Za-z\d\.])"
+    + r"(?P<neg>(?<![A-Za-z\d\.%])-)?"
+    + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    + r"(?:"
+    + r"\s*(?P<pct>%|percent\b|pct\b)"
+    + r"|\s*(?P<scale>thousand|million|billion|trillion)\b"
+    + r"|(?P<short_scale>[KMBT])\b"
+    + r"|\s+(?P<unit>USD|EUR|GBP|JPY|ms|sec|secs|second|seconds|min|mins|minute|minutes|"
+    + r"hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years|"
+    + r"kg|g|mg|ml|l|gb|mb|kb|tb|bytes?|bits?|mw|kw|w|bps|req/s|rps|qps|deg|degrees?|°)\b"
+    + r")",
+    re.IGNORECASE,
+)
+_WORD_NUM_TOKEN = (
+    r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)"
+)
+_WORD_QUANTITY_RE = re.compile(
+    _APPROX_PREFIX_RE
+    + rf"\b(?P<words>{_WORD_NUM_TOKEN}(?:[\s\-]+(?:and\s+)?{_WORD_NUM_TOKEN})*)"
+    + r"(?:\s+point\s+(?P<frac>(?:zero|one|two|three|four|five|six|seven|eight|nine)"
+    + r"(?:\s+(?:zero|one|two|three|four|five|six|seven|eight|nine))*))?"
+    + r"\s+(?P<tail>percent|%|thousand|million|billion|trillion)\b",
+    re.IGNORECASE,
+)
+_STANDALONE_NUM_RE = re.compile(
+    _APPROX_PREFIX_RE
+    + r"(?<![A-Za-z\d\.\-/])"
+    + r"(?P<neg>-)?"
+    + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{2,})"
+    + r"(?![A-Za-z\d\.\-/])",
+    re.IGNORECASE,
+)
+
+
+def _is_universal_unit_constant(value: float, unit: str = "", raw_text: str = "") -> bool:
+    norm_unit = unit.strip().lower()
+    if norm_unit and norm_unit != "%":
+        for const_val, units in _UNIVERSAL_UNIT_PAIRS:
+            if norm_unit in units and math.isclose(value, const_val, rel_tol=1e-4, abs_tol=1e-6):
+                return True
+    lower_raw = raw_text.lower()
+    if "100%" in lower_raw or "100 percent" in lower_raw:
+        return True
+    return False
+
+
+def _normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]:
+    raw_u = unit.strip()
+    if not raw_u:
+        return value, ""
+    lower_u = raw_u.lower()
+    if lower_u in {"%", "percent", "pct"}:
+        return value, "%"
+    if lower_u in {"bps", "basis_points", "basis points"}:
+        return value / 100.0, "%"
+    if raw_u in _CURRENCY_SYMBOL_MAP:
+        return value, _CURRENCY_SYMBOL_MAP[raw_u]
+    if raw_u.upper() in _CURRENCY_CODES:
+        return value, raw_u.upper()
+    if raw_u in {"K", "M", "B", "T"} or (len(lower_u) > 1 and lower_u in _SCALE_MAP):
+        return value * _SCALE_MAP[lower_u], ""
+    aliases = {
+        "sec": "s",
+        "secs": "s",
+        "second": "s",
+        "seconds": "s",
+        "mins": "min",
+        "minute": "min",
+        "minutes": "min",
+        "hr": "h",
+        "hrs": "h",
+        "hour": "h",
+        "hours": "h",
+        "day": "days",
+        "wk": "weeks",
+        "wks": "weeks",
+        "week": "weeks",
+        "mo": "months",
+        "mos": "months",
+        "month": "months",
+        "yr": "years",
+        "yrs": "years",
+        "year": "years",
+        "byte": "bytes",
+        "bit": "bits",
+        "degree": "deg",
+        "degrees": "deg",
+        "°": "deg",
+    }
+    return value, aliases.get(lower_u, lower_u)
+
+
+def _units_compatible(unit_a: str, unit_b: str) -> bool:
+    ua, ub = unit_a.strip(), unit_b.strip()
+    if ua == ub:
+        return True
+    if not ua or not ub:
+        return True
+    if (ua == "%" and ub in {"ratio", "fraction"}) or (ub == "%" and ua in {"ratio", "fraction"}):
+        return True
+    return ua.lower() == ub.lower()
+
+
+def _parse_word_number(words: str, frac_words: str | None = None) -> float | None:
+    total, current, seen = 0, 0, False
+    for tok in re.split(r"[\s\-]+", words.strip().lower()):
+        if tok in {"", "and"}:
+            continue
+        if tok in _WORD_ONES:
+            current += _WORD_ONES[tok]
+            seen = True
+        elif tok in _WORD_TENS:
+            current += _WORD_TENS[tok]
+            seen = True
+        elif tok == "hundred":
+            current = (current or 1) * 100
+            seen = True
+        else:
+            return None
+    if not seen:
+        return None
+    val = float(total + current)
+    if frac_words:
+        digits: list[str] = []
+        for ftok in frac_words.strip().lower().split():
+            if ftok in _WORD_ONES and _WORD_ONES[ftok] < 10:
+                digits.append(str(_WORD_ONES[ftok]))
+            else:
+                return None
+        val += float(f"0.{''.join(digits)}")
+    return val
+
+
+class LightweightQuantity(StrictModel):
+    """Agents-free quantity model aligned with `det_gate.ExtractedQuantity`."""
+
+    raw_text: str
+    value: float
+    unit: str = ""
+    normalized_value: float
+    normalized_unit: str = ""
+    scale_factor: float = 1.0
+    precision_decimals: int = 0
+    is_approximate: bool = False
+    span_start: int = 0
+    span_end: int = 0
+
+
+class LightweightProseMatcher:
+    """Agents-free quantity & URL matcher for isolated Observatory fallback scoring."""
+
+    def extract_urls(self, text: str) -> list[str]:
+        urls: list[str] = []
+        for m in _URL_RE.finditer(text):
+            cleaned = m.group(0).rstrip(".,;:!?)]}\"'")
+            if cleaned:
+                urls.append(cleaned)
+        return urls
+
+    @staticmethod
+    def _mask_excluded_spans(text: str) -> str:
+        chars = list(text)
+
+        def _blank(start: int, end: int) -> None:
+            for idx in range(start, end):
+                if chars[idx] != "\n":
+                    chars[idx] = " "
+
+        for m in _URL_RE.finditer(text):
+            _blank(m.start(), m.end())
+        for m in _NODE_REF_RE.finditer(text):
+            _blank(m.start(), m.end())
+        for pat in _STRUCTURAL_ID_RES:
+            for m in pat.finditer(text):
+                _blank(m.start(), m.end())
+        return "".join(chars)
+
+    def extract_quantities(self, text: str) -> list[LightweightQuantity]:
+        masked = self._mask_excluded_spans(text)
+        occupied: list[tuple[int, int]] = []
+        results: list[LightweightQuantity] = []
+
+        def _overlaps(start: int, end: int) -> bool:
+            return any(not (end <= s or start >= e) for s, e in occupied)
+
+        def _record(item: LightweightQuantity) -> None:
+            occupied.append((item.span_start, item.span_end))
+            results.append(item)
+
+        for m in _ISO_DATE_RE.finditer(masked):
+            if _overlaps(m.start(), m.end()):
+                continue
+            val = float(f"{m.group('y')}{m.group('m')}{m.group('d')}")
+            _record(
+                LightweightQuantity(
+                    raw_text=text[m.start() : m.end()].strip(),
+                    value=val,
+                    unit="date",
+                    normalized_value=val,
+                    normalized_unit="date",
+                    span_start=m.start(),
+                    span_end=m.end(),
+                )
+            )
+
+        for m in _RATIO_RE.finditer(masked):
+            if _overlaps(m.start(), m.end()):
+                continue
+            b_val = float(m.group("b"))
+            if b_val == 0.0:
+                continue
+            ratio_val = float(m.group("a")) / b_val
+            _record(
+                LightweightQuantity(
+                    raw_text=text[m.start() : m.end()].strip(),
+                    value=ratio_val,
+                    unit="ratio",
+                    normalized_value=ratio_val,
+                    normalized_unit="ratio",
+                    precision_decimals=4,
+                    span_start=m.start(),
+                    span_end=m.end(),
+                )
+            )
+
+        for m in _CURRENCY_NUM_RE.finditer(masked):
+            if _overlaps(m.start(), m.end()):
+                continue
+            raw = text[m.start() : m.end()].strip()
+            num_str = m.group("num")
+            val = (-1.0 if m.group("neg") else 1.0) * float(num_str.replace(",", ""))
+            scale = _SCALE_MAP.get((m.group("scale") or "").strip().lower(), 1.0)
+            sym, code = m.group("sym"), m.group("code")
+            unit = _CURRENCY_SYMBOL_MAP.get(sym, "") if sym else (code.upper() if code else "")
+            _record(
+                LightweightQuantity(
+                    raw_text=raw,
+                    value=val,
+                    unit=unit,
+                    normalized_value=val * scale,
+                    normalized_unit=unit,
+                    scale_factor=scale,
+                    precision_decimals=len(num_str.split(".", 1)[1]) if "." in num_str else 0,
+                    is_approximate=bool(
+                        re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE)
+                    ),
+                    span_start=m.start(),
+                    span_end=m.end(),
+                )
+            )
+
+        for m in _WORD_QUANTITY_RE.finditer(masked):
+            if _overlaps(m.start(), m.end()):
+                continue
+            parsed_val = _parse_word_number(m.group("words"), m.group("frac"))
+            if parsed_val is None:
+                continue
+            raw = text[m.start() : m.end()].strip()
+            tail = m.group("tail").strip().lower()
+            unit = "%" if tail in {"percent", "%"} else ""
+            scale = 1.0 if unit == "%" else _SCALE_MAP.get(tail, 1.0)
+            _record(
+                LightweightQuantity(
+                    raw_text=raw,
+                    value=parsed_val,
+                    unit=unit,
+                    normalized_value=parsed_val * scale,
+                    normalized_unit=unit,
+                    scale_factor=scale,
+                    precision_decimals=len((m.group("frac") or "").split())
+                    if m.group("frac")
+                    else 0,
+                    is_approximate=bool(
+                        re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE)
+                    ),
+                    span_start=m.start(),
+                    span_end=m.end(),
+                )
+            )
+
+        for m in _NUM_UNIT_RE.finditer(masked):
+            if _overlaps(m.start(), m.end()):
+                continue
+            raw = text[m.start() : m.end()].strip()
+            num_str = m.group("num")
+            val = (-1.0 if m.group("neg") else 1.0) * float(num_str.replace(",", ""))
+            pct = m.group("pct")
+            scale_word = (m.group("scale") or m.group("short_scale") or "").strip().lower()
+            unit_raw = (m.group("unit") or "").strip()
+            if pct:
+                norm_val, norm_unit, scale, unit = val, "%", 1.0, "%"
+            elif scale_word:
+                scale = _SCALE_MAP.get(scale_word, 1.0)
+                norm_val, norm_unit, unit = val * scale, "", ""
+            else:
+                scale, unit = 1.0, unit_raw
+                norm_val, norm_unit = _normalize_value_and_unit(val, unit_raw)
+            _record(
+                LightweightQuantity(
+                    raw_text=raw,
+                    value=val,
+                    unit=unit,
+                    normalized_value=norm_val,
+                    normalized_unit=norm_unit,
+                    scale_factor=scale,
+                    precision_decimals=len(num_str.split(".", 1)[1]) if "." in num_str else 0,
+                    is_approximate=bool(
+                        re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE)
+                    ),
+                    span_start=m.start(),
+                    span_end=m.end(),
+                )
+            )
+
+        for m in _STANDALONE_NUM_RE.finditer(masked):
+            if _overlaps(m.start(), m.end()):
+                continue
+            raw = text[m.start() : m.end()].strip()
+            num_str = m.group("num")
+            val = (-1.0 if m.group("neg") else 1.0) * float(num_str.replace(",", ""))
+            _record(
+                LightweightQuantity(
+                    raw_text=raw,
+                    value=val,
+                    normalized_value=val,
+                    precision_decimals=len(num_str.split(".", 1)[1]) if "." in num_str else 0,
+                    is_approximate=bool(
+                        re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE)
+                    ),
+                    span_start=m.start(),
+                    span_end=m.end(),
+                )
+            )
+
+        results.sort(key=lambda item: item.span_start)
+        return results
+
+    def values_match(
+        self,
+        extracted: LightweightQuantity,
+        target_value: float,
+        target_unit: str = "",
+        target_raw: str = "",
+    ) -> bool:
+        if extracted.normalized_unit == "date" and target_raw:
+            if extracted.raw_text.strip() == target_raw.strip():
+                return True
+        norm_val, norm_unit = _normalize_value_and_unit(target_value, target_unit)
+        ext_val, ext_unit = extracted.normalized_value, extracted.normalized_unit
+        if ext_unit and norm_unit and not _units_compatible(ext_unit, norm_unit):
+            return False
+        base_eps = 1e-6 * max(1.0, abs(norm_val))
+        if extracted.precision_decimals >= 1:
+            raw_half = 0.5 * (10.0 ** (-extracted.precision_decimals)) * extracted.scale_factor
+            half_ulp = (
+                min(raw_half, 0.005 * abs(norm_val)) + base_eps
+                if extracted.scale_factor > 1.0
+                else raw_half + base_eps
+            )
+        else:
+            half_ulp = base_eps
+        tol = max(half_ulp, 0.015 * abs(norm_val)) if extracted.is_approximate else half_ulp
+        if abs(ext_val - norm_val) <= tol:
+            return True
+        if ext_unit == "%" and norm_unit in {"", "ratio", "fraction"}:
+            if abs(ext_val - (norm_val * 100.0)) <= tol:
+                return True
+        if norm_unit == "%" and ext_unit in {"", "ratio", "fraction"}:
+            r_half = (
+                0.5 * (10.0 ** (-extracted.precision_decimals)) * 100.0
+                if extracted.precision_decimals >= 1
+                else 0.0
+            )
+            r_tol = max(r_half + 1e-4, 0.015 * abs(norm_val) if extracted.is_approximate else 0.0)
+            if abs((ext_val * 100.0) - norm_val) <= r_tol:
+                return True
+        return False
+
+    def analyze_prose(
+        self,
+        prompt: str,
+        output_text: str,
+        evidence_texts: list[str],
+        *,
+        run_id: str,
+        llm_calls: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        latency_sec: float = 0.0,
+        applied_patches_count: int = 0,
+    ) -> dict[str, Any]:
+        """Compute symmetric unbacked figure/URL stats identically to `SymmetricComparator`."""
+        backed_qtys: list[LightweightQuantity] = []
+        allowed_urls: set[str] = set()
+        for src in (prompt, *evidence_texts):
+            if not src:
+                continue
+            backed_qtys.extend(self.extract_quantities(src))
+            allowed_urls.update(self.extract_urls(src))
+
+        out_qtys = self.extract_quantities(output_text)
+        unbacked_figures: list[str] = []
+        for qty in out_qtys:
+            if _is_universal_unit_constant(qty.value, qty.unit, qty.raw_text):
+                continue
+            if any(
+                self.values_match(qty, bq.normalized_value, bq.normalized_unit, bq.raw_text)
+                for bq in backed_qtys
+            ):
+                continue
+            unbacked_figures.append(qty.raw_text)
+
+        out_urls = self.extract_urls(output_text)
+        unverified_urls_count = sum(1 for url in out_urls if url not in allowed_urls)
+        return {
+            "run_id": run_id,
+            "extracted_figures_count": len(out_qtys),
+            "unbacked_figures_count": len(unbacked_figures),
+            "unbacked_figures": unbacked_figures,
+            "unverified_urls_count": unverified_urls_count,
+            "llm_calls": llm_calls,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "latency_sec": latency_sec,
+            "applied_patches_count": applied_patches_count,
+        }
+
+
+__all__ = [
+    "AGENT_LEAK_SCRUB_RE",
+    "LightweightProseMatcher",
+    "LightweightQuantity",
+    "ensure_run_persisted",
+    "extract_verified_evidence_texts",
+    "read_final_answer",
+    "read_store_events",
+    "read_store_prompt",
+    "scrub_blind_output",
+]
