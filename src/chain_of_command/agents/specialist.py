@@ -276,27 +276,76 @@ def _coerce_delta(payload: dict[str, Any], task: TaskNode) -> tuple[GraphDelta, 
     return delta, draft_text
 
 
+def _parse_single_tool_item(item: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    raw_fn = item.get("function") if isinstance(item.get("function"), dict) else None
+    raw_name = (
+        item.get("tool")
+        or item.get("tool_name")
+        or item.get("name")
+        or item.get("action")
+        or (raw_fn.get("name") if raw_fn else None)
+    )
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    raw_args = (
+        item.get("args")
+        if item.get("args") is not None
+        else (
+            item.get("arguments")
+            if item.get("arguments") is not None
+            else (
+                item.get("input")
+                if item.get("input") is not None
+                else (
+                    item.get("params")
+                    if item.get("params") is not None
+                    else (raw_fn.get("arguments") if raw_fn else {})
+                )
+            )
+        )
+    )
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            raw_args = parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            raw_args = {}
+    return raw_name.strip(), dict(raw_args) if isinstance(raw_args, dict) else {}
+
+
 def _extract_tool_requests(payload: dict[str, Any] | None) -> list[tuple[str, dict[str, Any]]]:
     if not payload:
         return []
     requests: list[tuple[str, dict[str, Any]]] = []
-    batch = payload.get("tool_calls")
+    batch = payload.get("tool_calls") or payload.get("tools")
     if isinstance(batch, list):
         for item in batch[:_MAX_BATCH_TOOLS]:
-            if (
-                isinstance(item, dict)
-                and isinstance(item.get("tool"), str)
-                and item["tool"].strip()
-            ):
-                raw_args = item.get("args") or item.get("arguments") or {}
-                requests.append(
-                    (item["tool"].strip(), dict(raw_args) if isinstance(raw_args, dict) else {})
-                )
-    if not requests and isinstance(payload.get("tool"), str) and payload["tool"].strip():
-        raw_args = payload.get("args") or payload.get("arguments") or {}
-        requests.append(
-            (payload["tool"].strip(), dict(raw_args) if isinstance(raw_args, dict) else {})
-        )
+            if isinstance(item, dict):
+                parsed_item = _parse_single_tool_item(item)
+                if parsed_item is not None:
+                    requests.append(parsed_item)
+    if not requests:
+        # Guard: avoid confusing a DecisionNode-only payload that happens to carry `action`
+        # with a tool invocation unless it also omits delta keys or matches a real tool name.
+        known_tools = {
+            "python_sandbox",
+            "list_files",
+            "read_file",
+            "search_files",
+            "stage_file_edit",
+            "web_search",
+            "web_fetch",
+            "query_peer",
+            "share_evidence",
+            "flag_conflict",
+        }
+        parsed_single = _parse_single_tool_item(payload)
+        if parsed_single is not None and (
+            isinstance(payload.get("tool"), str)
+            or isinstance(payload.get("tool_name"), str)
+            or parsed_single[0] in known_tools
+        ):
+            requests.append(parsed_single)
     return requests
 
 
@@ -349,7 +398,12 @@ class SpecialistRunner:
                 ]
             )
         if self._web_enabled:
-            tools_doc.extend(['- web_search: {"query": "..."}', '- web_fetch: {"url": "..."}'])
+            tools_doc.extend(
+                [
+                    '- web_search: {"query": "..."}',
+                    '- web_fetch: {"url": "..."} (required before citing prompt URLs or external docs)',
+                ]
+            )
         if self._profile.enable_query_peer:
             tools_doc.append(
                 '- query_peer: {"to_agent": "spec_#", "question": "...", "ref_node_ids": []}'
@@ -422,9 +476,21 @@ class SpecialistRunner:
                     }
                 )
             if tool_name == "python_sandbox":
+                code_str = str(
+                    args.get("code")
+                    or args.get("script")
+                    or args.get("python_code")
+                    or args.get("source")
+                    or ""
+                ).strip()
+                if not code_str:
+                    return (
+                        "Tool error (python_sandbox): missing required non-empty 'code' argument. "
+                        'Pass {"tool": "python_sandbox", "args": {"code": "print(...)"}}.'
+                    )
                 jail_root = getattr(self._ws, "jail_root", None)
                 ev, res = await self._sandbox.execute(
-                    str(args.get("code", "")),
+                    code_str,
                     self._scadg,
                     agent_id,
                     ro_workspace=jail_root,
@@ -546,6 +612,36 @@ class SpecialistRunner:
                 last_payload = payload
             else:
                 last_payload = {"draft_text": last_text}
+
+            # Guard against empty emissions (or dropped rework deltas with zero SCADG nodes).
+            probe_delta, probe_text = _coerce_delta(last_payload, task)
+            has_delta_nodes = bool(
+                probe_delta.figures
+                or probe_delta.claims
+                or probe_delta.assumptions
+                or probe_delta.decisions
+                or probe_delta.constraints
+            )
+            has_staged_patches = bool(getattr(self._ws, "staged_patches", ()))
+            is_empty_submission = (not probe_text and not has_delta_nodes) or (
+                task.rework_count > 0 and not has_delta_nodes and not has_staged_patches
+            )
+            if is_empty_submission and not final_turn and not self._budget.exhausted():
+                messages.append(
+                    {"role": "assistant", "content": resp.text or parsed.reasoning or "{}"}
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Empty submission rejected: you emitted neither tool calls nor any "
+                            "GraphDelta claims/figures/draft_text. Invoke the required tools now "
+                            '(`{"tool_calls": [{"tool": "...", "args": {...}}]}`) or return a '
+                            "populated JSON GraphDelta."
+                        ),
+                    }
+                )
+                continue
             break
 
         inbox_left = await self._drain_inbox(agent_id)

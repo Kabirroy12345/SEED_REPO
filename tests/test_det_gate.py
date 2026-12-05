@@ -790,3 +790,181 @@ async def test_stage3a_replay_with_workspace_dir_succeeds(tmp_path: Path) -> Non
         "spec_1",
     )
     assert tickets == []
+
+
+@pytest.mark.asyncio
+async def test_multiline_sandbox_stdout_does_not_swallow_next_line_unit_and_backtick_urls() -> None:
+    """Regression: `_NUM_UNIT_RE` must not swallow newlines into units, and backtick URLs stay clean."""
+    matcher = NumericMatcher()
+    assert matcher.extract_urls("See `https://www.sqlite.org/wal.html` for details.") == [
+        "https://www.sqlite.org/wal.html"
+    ]
+    stdout = "Bytes/sec: 2048000\nMiB/min: 117.1875\nSec between checkpoints: 2.0\n"
+    qtys = matcher.extract_quantities(stdout)
+    assert any(matcher.values_match(q, 117.1875, "MiB/min", "117.1875 MiB/min") for q in qtys), (
+        f"Expected 117.1875 MiB/min match, got {[(q.raw_text, q.normalized_unit) for q in qtys]}"
+    )
+    assert all("\n" not in q.raw_text for q in qtys)
+
+
+@pytest.mark.asyncio
+async def test_rate_units_binary_prefixes_and_hyphenated_modifiers_match_cleanly() -> None:
+    """Rate denominators, KiB/MiB->bytes conversions, and hyphenated modifiers ('1,000-page') match."""
+    from chain_of_command.observatory._shared import LightweightProseMatcher
+
+    matcher = NumericMatcher()
+    lw = LightweightProseMatcher()
+
+    prose = (
+        "At 250 transactions/sec across 1000 pages with 8,192 bytes per page, "
+        "peak throughput reaches 2,048,000 bytes/sec (117.1875 MiB/min; 117.2 MiB/min rounded)."
+    )
+    qtys = matcher.extract_quantities(prose)
+    # Compound rate suffix preserved & matches equivalent MiB/min <-> bytes/sec
+    q_bytes_sec = next(q for q in qtys if "2,048,000" in q.raw_text)
+    assert q_bytes_sec.normalized_unit == "bytes/s"
+    assert matcher.values_match(q_bytes_sec, 2_048_000.0, "bytes/sec", "2,048,000 bytes/sec")
+    assert matcher.values_match(q_bytes_sec, 117.1875, "MiB/min", "117.1875 MiB/min")
+
+    q_mib_round = next(q for q in qtys if "117.2" in q.raw_text)
+    assert matcher.values_match(q_mib_round, 117.1875, "MiB/min", "117.1875 MiB/min")
+
+    # Binary IEC KiB <-> bytes and hyphenated modifiers ("1,000-page", "8,192-byte")
+    prompt_qtys = matcher.extract_quantities("Assume 1,000-page WAL and 8 KiB (8,192-byte) pages.")
+    q_1000_page = next(q for q in prompt_qtys if "1,000" in q.raw_text)
+    q_8_kib = next(q for q in prompt_qtys if "8 KiB" in q.raw_text)
+    q_8192_byte = next(q for q in prompt_qtys if "8,192-byte" in q.raw_text)
+    assert matcher.values_match(q_1000_page, 1000.0, "pages", "1000 pages")
+    assert matcher.values_match(q_8_kib, 8192.0, "bytes", "8,192 bytes")
+    assert matcher.values_match(q_8192_byte, 8.0, "KiB", "8 KiB")
+
+    # Full audit submission pass using WAL scenario numbers & prompt quotes
+    snap = GraphSnapshot(
+        run_id="run_wal_rates",
+        prompt_facts=[
+            PromptFactNode(
+                id="P1",
+                quote="WAL reaches 1,000-page size with 8,192-byte pages (8 KiB) at 250 TPS.",
+            )
+        ],
+        evidence=[
+            EvidenceNode(
+                id="E_sbx_wal",
+                source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                locator="python_sandbox",
+                quote_or_stdout="bytes_per_sec=2048000\nmib_per_min=117.1875\n",
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T_wal",
+        figures=[
+            FigureNode(
+                id="F_rate",
+                entity="wal",
+                metric="throughput",
+                value=2_048_000.0,
+                raw_text="2,048,000 bytes/sec",
+                unit="bytes/sec",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sbx_wal"],
+                owner_agent="spec_1",
+            ),
+            FigureNode(
+                id="F_mib",
+                entity="wal",
+                metric="throughput_min",
+                value=117.1875,
+                raw_text="117.1875 MiB/min",
+                unit="MiB/min",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sbx_wal"],
+                owner_agent="spec_1",
+            ),
+            FigureNode(
+                id="F_pg",
+                entity="wal",
+                metric="page_bytes",
+                value=8192.0,
+                raw_text="8,192 bytes",
+                unit="bytes",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+                owner_agent="spec_1",
+            ),
+        ],
+        claims=[
+            ClaimNode(
+                id="C_wal",
+                text="A 1000 pages WAL at 8 KiB page size writes 2,048,000 bytes/sec (117.2 MiB/min) [@E_sbx_wal].",
+                epistemic_tier=EpistemicTier.COMPUTED,
+                supported_by=["F_rate", "F_mib", "F_pg", "E_sbx_wal", "P1"],
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    gate = DeterministicGate(PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536))
+    tickets = await gate.audit_submission(
+        snap,
+        delta,
+        "Across 1000 pages (8,192 bytes each), throughput is 2,048,000 bytes/sec (117.1875 MiB/min) [@E_sbx_wal].",
+        "spec_1",
+    )
+    assert tickets == []
+
+    # LightweightProseMatcher parity: 0 unbacked figures for valid prose
+    stats = lw.analyze_prose(
+        "Assume 1,000-page WAL and 8 KiB pages.",
+        "Across 1000 pages (8,192 bytes each), throughput is 2,048,000 bytes/sec (117.2 MiB/min).",
+        ["bytes_per_sec=2048000\nmib_per_min=117.1875\n"],
+        run_id="lw_test",
+    )
+    assert stats["unbacked_figures"] == []
+
+    # Verified sandbox EvidenceNode backs synthesis prose even if intermediate figures stayed draft/superseded
+    synth_snap = GraphSnapshot(
+        run_id="run_synth_ev",
+        prompt_facts=[
+            PromptFactNode(
+                id="P4",
+                quote="Each transaction modifies 2 database pages of 4,096 bytes.",
+            )
+        ],
+        evidence=[
+            EvidenceNode(
+                id="E_sbx_wal",
+                source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                locator="python_sandbox",
+                quote_or_stdout="bytes_per_sec: 2048000\nmib_per_min: 117.1875\n",
+                verified=True,
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    f_p4_delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T_wal2",
+        figures=[
+            FigureNode(
+                id="F_P4",
+                entity="wal",
+                metric="pages_per_tx",
+                value=2.0,
+                raw_text="2 database pages",
+                unit="pages/tx",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P4"],
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    assert await gate.audit_submission(synth_snap, f_p4_delta, "2 pages per tx.", "spec_1") == []
+    assert (
+        await gate.audit_synthesis_prose(
+            synth_snap,
+            "SQLite generates 2,048,000 bytes/sec (117.1875 MiB/min) across 4,096 bytes pages.",
+        )
+        == []
+    )

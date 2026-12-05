@@ -413,3 +413,35 @@ async def test_blind_judge_regex_fallback_negation_and_dual_mention_safe() -> No
     seed_team_first = next(s for s, m in seeds if m["A"] == "team")
     winner, _ = await comp.blind_judge("Prompt", "Team", "Base", judge, seed=seed_team_first)
     assert winner == "tie"
+
+
+@pytest.mark.asyncio
+async def test_baseline_retries_empty_response_and_handles_tool_calls_batch(tmp_path: Path) -> None:
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "retry_batch.db")
+    try:
+        llm = FakeLLMClient(
+            [
+                "",
+                json.dumps(
+                    {
+                        "tool_calls": [
+                            {"name": "python_sandbox", "arguments": {"code": "print(6 * 7)"}},
+                            {"tool": "python_sandbox", "args": {"code": "print(100 + 23)"}},
+                        ]
+                    }
+                ),
+                json.dumps({"final_answer": "Computed 42 and 123."}),
+            ]
+        )
+        baseline = SingleAgentBaseline(cfg, store, llm_client=llm, max_turns=5)
+        res = await baseline.run("Compute 6*7 and 100+23.", run_id="base_retry_batch")
+        assert res.status.state == RunState.COMPLETED
+        assert res.status.llm_calls == 3
+        assert "42" in res.final_answer and "123" in res.final_answer
+        assert (
+            len([e for e in res.evidence if e.source_type == EvidenceSourceType.PYTHON_SANDBOX])
+            == 2
+        )
+    finally:
+        store.close()

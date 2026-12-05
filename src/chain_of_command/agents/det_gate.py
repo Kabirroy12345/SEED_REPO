@@ -44,7 +44,7 @@ _INACTIVE_STATUSES: frozenset[NodeStatus] = frozenset(
     }
 )
 
-_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\},;]+", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]\},;]+", re.IGNORECASE)
 _NODE_REF_RE = re.compile(r"\[?@[PEFACDK][A-Za-z0-9_\-]*\]?")
 
 # Structural / protocol / standard identifiers excluded from empirical quantity checks.
@@ -76,8 +76,8 @@ _STRUCTURAL_ID_RES: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"(?<![\$€£¥\.\d\-])\b(?:1[0-2]|[1-9])\b"
         r"(?!(?:\s*%|\s*percent|\s*(?:k|m|b|t|thousand|million|billion|trillion)\b|"
-        r"\s*(?:usd|eur|gbp|jpy|ms|sec|s|min|hr|hrs|hours?|days?|weeks?|months?|years?|"
-        r"kg|g|mg|ml|l|gb|mb|kb|tb|mw|kw|bps)\b))"
+        r"\s*(?:usd|eur|gbp|jpy|ms|sec|secs|second|seconds|s|min|mins|minute|minutes|"
+        r"hr|hrs|hours?|days?|weeks?|months?|years?|kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|bytes?|bits?|pages?|mw|kw|bps)\b))"
         r"\s+(?:[A-Za-z\-]+\s+){0,2}"
         r"(?:steps?|risks?|options?|phases?|stages?|criteria|pillars?|tracks?|layers?|"
         r"recommendations?|scenarios?|factors?|categories|category|branches?|priorities|"
@@ -165,26 +165,29 @@ _RATIO_RE = re.compile(
 # Currency + number + optional scale: $1.2 million, -$1,200,000, $40M, USD 40B, €500k
 _CURRENCY_NUM_RE = re.compile(
     _APPROX_PREFIX_RE
-    + r"(?:(?<![A-Za-z\d])(?P<neg>-)\s*)?"
-    + r"(?:(?P<sym>[\$€£¥])\s*|(?P<code>USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)\s+)"
+    + r"(?:(?<![A-Za-z\d])(?P<neg>-)[ \t]*)?"
+    + r"(?:(?P<sym>[\$€£¥])[ \t]*|(?P<code>USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)[ \t]+)"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    + r"(?:\s*(?P<scale>thousand|million|billion|trillion|[KMBT]\b))?",
+    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|[KMBT]\b))?",
     re.IGNORECASE,
 )
 
-# Number + percent / scale / unit: 14%, -39%, 14.3%, 14 percent, 1.2M, 40 ms, 256 MB
+# Number + percent / scale / unit: 14%, -39%, 14.3%, 14 percent, 1.2M, 40 ms, 256 MB, 2,048,000 bytes/sec, 8,192-byte
 _NUM_UNIT_RE = re.compile(
     _APPROX_PREFIX_RE
     + r"(?<![A-Za-z\d\.])"
     + r"(?P<neg>(?<![A-Za-z\d\.%])-)?"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     + r"(?:"
-    + r"\s*(?P<pct>%|percent\b|pct\b)"
-    + r"|\s*(?P<scale>thousand|million|billion|trillion)\b"
+    + r"[ \t]*(?P<pct>%|percent\b|pct\b)"
+    + r"|[ \t]*(?P<scale>thousand|million|billion|trillion)\b"
     + r"|(?P<short_scale>[KMBT])\b"
-    + r"|\s+(?P<unit>USD|EUR|GBP|JPY|ms|sec|secs|second|seconds|min|mins|minute|minutes|"
+    + r"|[ \t\-]+(?P<unit>(?:USD|EUR|GBP|JPY|ms|sec|secs|second|seconds|min|mins|minute|minutes|"
     + r"hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years|"
-    + r"kg|g|mg|ml|l|gb|mb|kb|tb|bytes?|bits?|mw|kw|w|bps|req/s|rps|qps|deg|degrees?|°)\b"
+    + r"kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|bytes?|bits?|(?:database[ \t]+)?pages?(?:/tx)?|mw|kw|w|bps|rps|qps|deg|degrees?|°)"
+    + r"(?:/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h|"
+    + r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|query|queries))?"
+    + r"|(?:(?:write|read)[ \t]+)?(?:transactions?|reqs?|ops?|tx|queries)/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h))\b"
     + r")",
     re.IGNORECASE,
 )
@@ -197,9 +200,9 @@ _WORD_NUM_TOKEN = (
 )
 _WORD_QUANTITY_RE = re.compile(
     _APPROX_PREFIX_RE
-    + rf"\b(?P<words>{_WORD_NUM_TOKEN}(?:[\s\-]+(?:and\s+)?{_WORD_NUM_TOKEN})*)"
-    + r"(?:\s+point\s+(?P<frac>(?:zero|one|two|three|four|five|six|seven|eight|nine)(?:\s+(?:zero|one|two|three|four|five|six|seven|eight|nine))*))?"
-    + r"\s+(?P<tail>percent|%|thousand|million|billion|trillion)\b",
+    + rf"\b(?P<words>{_WORD_NUM_TOKEN}(?:[ \t\-]+(?:and[ \t]+)?{_WORD_NUM_TOKEN})*)"
+    + r"(?:[ \t]+point[ \t]+(?P<frac>(?:zero|one|two|three|four|five|six|seven|eight|nine)(?:[ \t]+(?:zero|one|two|three|four|five|six|seven|eight|nine))*))?"
+    + r"[ \t]+(?P<tail>percent|%|thousand|million|billion|trillion)\b",
     re.IGNORECASE,
 )
 
@@ -209,7 +212,7 @@ _STANDALONE_NUM_RE = re.compile(
     + r"(?<![A-Za-z\d\.\-/])"
     + r"(?P<neg>-)?"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{2,})"
-    + r"(?![A-Za-z\d\.\-/])",
+    + r"(?!(?:[A-Za-z\d\./]|-\d))",
     re.IGNORECASE,
 )
 
@@ -285,11 +288,43 @@ def normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]:
         return value, _CURRENCY_SYMBOL_MAP[raw_u]
     if raw_u.upper() in _CURRENCY_CODES:
         return value, raw_u.upper()
+    # Time/mass/data canonical aliases & byte-prefix multipliers
+    _data_size_bytes: dict[str, float] = {
+        "byte": 1.0,
+        "bytes": 1.0,
+        "kib": 1024.0,
+        "mib": 1024.0**2,
+        "gib": 1024.0**3,
+        "tib": 1024.0**4,
+        "kb": 1_000.0,
+        "mb": 1_000_000.0,
+        "gb": 1_000_000_000.0,
+        "tb": 1_000_000_000_000.0,
+    }
+    _rate_den_seconds: dict[str, float] = {
+        "s": 1.0,
+        "min": 60.0,
+        "h": 3600.0,
+        "days": 86400.0,
+        "weeks": 604800.0,
+        "years": 31536000.0,
+    }
+    if "/" in raw_u:
+        num_part, den_part = raw_u.split("/", 1)
+        num_val, num_norm = normalize_value_and_unit(value, num_part.strip())
+        _, den_norm = normalize_value_and_unit(1.0, den_part.strip())
+        if num_norm and den_norm:
+            if den_norm in _rate_den_seconds:
+                return num_val / _rate_den_seconds[den_norm], f"{num_norm}/s"
+            return num_val, f"{num_norm}/{den_norm}"
+
+    if lower_u in _data_size_bytes:
+        return value * _data_size_bytes[lower_u], "bytes"
+
     # Keep lowercase SI single-letter units ('m' meters, 'b' bytes, 't' tonnes) distinct from K/M/B/T scales.
     if raw_u in {"K", "M", "B", "T"} or (len(lower_u) > 1 and lower_u in _SCALE_MAP):
         return value * _SCALE_MAP[lower_u], ""
 
-    # Time/mass/data canonical aliases
     alias_map = {
         "sec": "s",
         "secs": "s",
@@ -314,9 +349,20 @@ def normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]:
         "year": "years",
         "byte": "bytes",
         "bit": "bits",
+        "page": "pages",
+        "database page": "pages",
+        "database pages": "pages",
+        "transaction": "tx",
+        "transactions": "tx",
+        "write transaction": "tx",
+        "write transactions": "tx",
+        "read transaction": "tx",
+        "read transactions": "tx",
         "degree": "deg",
         "degrees": "deg",
         "°": "deg",
+        "rps": "req/s",
+        "qps": "query/s",
     }
     return value, alias_map.get(lower_u, lower_u)
 
@@ -372,7 +418,7 @@ class NumericMatcher:
         """Extract all http/https URLs verbatim, stripping trailing punctuation."""
         urls: list[str] = []
         for match in _URL_RE.finditer(text):
-            cleaned = match.group(0).rstrip(".,;:!?)]}\"'")
+            cleaned = match.group(0).rstrip(".,;:!?)]}\"'`")
             if cleaned:
                 urls.append(cleaned)
         return urls
@@ -537,9 +583,9 @@ class NumericMatcher:
                 norm_val, norm_unit = val * scale, ""
                 unit = ""
             else:
-                scale = 1.0
                 unit = unit_raw
                 norm_val, norm_unit = normalize_value_and_unit(val, unit_raw)
+                scale = abs(norm_val / val) if val != 0.0 and norm_val != val else 1.0
 
             _record(
                 ExtractedQuantity(
@@ -621,6 +667,29 @@ class NumericMatcher:
 
         if abs(ext_val - norm_target_val) <= tol:
             return True
+
+        # Unannotated sandbox/table prints (e.g., "MiB/min: 117.1875") record the raw numeric value
+        # without an inline unit suffix on the number itself; match raw unscaled value for non-currency byte/rate units.
+        if (
+            not ext_unit
+            and extracted.scale_factor == 1.0
+            and target_unit.strip()
+            and norm_target_unit not in _CURRENCY_CODES
+            and (norm_target_unit == "bytes" or "/" in norm_target_unit)
+        ):
+            unscaled_eps = 1e-6 * max(1.0, abs(target_value))
+            unscaled_half = (
+                0.5 * (10.0 ** (-extracted.precision_decimals)) + unscaled_eps
+                if extracted.precision_decimals >= 1
+                else unscaled_eps
+            )
+            unscaled_tol = (
+                max(unscaled_half, 0.015 * abs(target_value))
+                if extracted.is_approximate
+                else unscaled_half
+            )
+            if abs(ext_val - target_value) <= unscaled_tol:
+                return True
 
         # Handle percentage <-> decimal ratio equivalence (14% <-> 0.14)
         if ext_unit == "%" and norm_target_unit in {"", "ratio", "fraction"}:
@@ -752,6 +821,9 @@ class DeterministicGate:
         qty: ExtractedQuantity,
         active_figures: list[FigureNode],
         assumption_texts: list[str],
+        prompt_texts: list[str] | None = None,
+        inactive_figures: list[FigureNode] | None = None,
+        evidence_texts: list[str] | None = None,
     ) -> bool:
         if is_universal_unit_constant(qty.value, qty.unit, qty.raw_text):
             return True
@@ -766,6 +838,23 @@ class DeterministicGate:
                     qty, a_qty.normalized_value, a_qty.normalized_unit, a_qty.raw_text
                 ):
                     return True
+
+        # Allow verbatim user-prompt facts & verified tool evidence outputs (e.g., sandbox stdout,
+        # fetched documentation quotes) unless contradicted by a DISPUTED or STALE figure.
+        backing_texts: list[str] = [*(prompt_texts or ()), *(evidence_texts or ())]
+        if backing_texts:
+            blocked_by_conflict = any(
+                fig.status in {NodeStatus.DISPUTED, NodeStatus.STALE}
+                and self._matcher.values_match(qty, fig.value, fig.unit, fig.raw_text)
+                for fig in (inactive_figures or ())
+            )
+            if not blocked_by_conflict:
+                for b_text in backing_texts:
+                    for b_qty in self._matcher.extract_quantities(b_text):
+                        if self._matcher.values_match(
+                            qty, b_qty.normalized_value, b_qty.normalized_unit, b_qty.raw_text
+                        ):
+                            return True
         return False
 
     def _audit_figure_provenance_and_collisions(
@@ -899,8 +988,16 @@ class DeterministicGate:
                 if src_text and fig.origin != FigureOrigin.COMPUTED:
                     src_qtys = self._matcher.extract_quantities(src_text)
                     if src_qtys:
+                        lower_src = src_text.lower()
+                        fig_unit_low = fig.unit.strip().lower()
                         matched_src = any(
                             self._matcher.values_match(sq, fig.value, fig.unit, fig.raw_text)
+                            or (
+                                fig_unit_low == "pages/tx"
+                                and sq.normalized_unit == "pages"
+                                and math.isclose(sq.normalized_value, fig.value, rel_tol=1e-4)
+                                and ("transaction" in lower_src or "tx" in lower_src)
+                            )
                             for sq in src_qtys
                         )
                         if not matched_src:
@@ -1206,6 +1303,16 @@ class DeterministicGate:
             for a in delta.assumptions
             if a.status not in _INACTIVE_STATUSES
         ]
+        inactive_figures = [
+            f
+            for f in snapshot.figures
+            if f.status in _INACTIVE_STATUSES
+            and f.id not in superseded_ids
+            and f.id not in updated_fig_ids
+        ] + [f for f in delta.figures if f.status in _INACTIVE_STATUSES]
+        prompt_texts = [
+            p.quote for p in list(snapshot.prompt_facts) + list(delta.prompt_facts) if p.quote
+        ]
 
         # 1. Forged URL check across draft prose and delta claims/decisions
         allowed_urls = self._collect_allowed_urls(snapshot, delta)
@@ -1234,7 +1341,9 @@ class DeterministicGate:
 
         # 3. Draft prose quantity verification
         for qty in self._matcher.extract_quantities(draft_text):
-            if not self._match_quantity_against_figures(qty, active_figures, assumption_texts):
+            if not self._match_quantity_against_figures(
+                qty, active_figures, assumption_texts, prompt_texts, inactive_figures
+            ):
                 tickets.append(
                     self._make_ticket(
                         target_node_id=delta.task_id,
@@ -1269,7 +1378,7 @@ class DeterministicGate:
             }:
                 for qty in self._matcher.extract_quantities(claim.text):
                     if not self._match_quantity_against_figures(
-                        qty, active_figures, assumption_texts
+                        qty, active_figures, assumption_texts, prompt_texts, inactive_figures
                     ):
                         tickets.append(
                             self._make_ticket(
@@ -1309,7 +1418,9 @@ class DeterministicGate:
 
         for dec in delta.decisions:
             for qty in self._matcher.extract_quantities(dec.action):
-                if not self._match_quantity_against_figures(qty, active_figures, assumption_texts):
+                if not self._match_quantity_against_figures(
+                    qty, active_figures, assumption_texts, prompt_texts, inactive_figures
+                ):
                     tickets.append(
                         self._make_ticket(
                             target_node_id=dec.id,
@@ -1363,6 +1474,22 @@ class DeterministicGate:
             for a in snapshot.assumptions
             if a.status not in _INACTIVE_STATUSES
         ]
+        inactive_figures = [f for f in snapshot.figures if f.status in _INACTIVE_STATUSES]
+        prompt_texts = [p.quote for p in snapshot.prompt_facts if p.quote]
+        evidence_texts = [
+            e.quote_or_stdout
+            for e in snapshot.evidence
+            if e.verified
+            and e.quote_or_stdout
+            and e.source_type
+            in {
+                EvidenceSourceType.PYTHON_SANDBOX,
+                EvidenceSourceType.Z3_SOLVER,
+                EvidenceSourceType.FILE,
+                EvidenceSourceType.WEB_FETCH,
+                EvidenceSourceType.WEB_SEARCH,
+            }
+        ]
 
         for url in self._matcher.extract_urls(final_text):
             if url not in allowed_urls:
@@ -1379,7 +1506,14 @@ class DeterministicGate:
                 )
 
         for qty in self._matcher.extract_quantities(final_text):
-            if not self._match_quantity_against_figures(qty, active_figures, assumption_texts):
+            if not self._match_quantity_against_figures(
+                qty,
+                active_figures,
+                assumption_texts,
+                prompt_texts,
+                inactive_figures,
+                evidence_texts=evidence_texts,
+            ):
                 tickets.append(
                     self._make_ticket(
                         target_node_id="synthesis",

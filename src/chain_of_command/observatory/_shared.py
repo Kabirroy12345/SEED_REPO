@@ -8,24 +8,140 @@ with `eval/metrics.py`, `eval/runner.py`, and `mcp_server/server.py`.
 
 from __future__ import annotations
 
+import difflib
+import hashlib
 import math
 import re
 from typing import Any
 
 from chain_of_command.contracts import RunStoreProtocol
-from chain_of_command.graph.models import GraphSnapshot, RunStatus, StrictModel
+from chain_of_command.graph.models import (
+    GraphSnapshot,
+    PatchBackup,
+    RunStatus,
+    StagedPatch,
+    StrictModel,
+)
 
 AGENT_LEAK_SCRUB_RE = re.compile(
     r"\b(?:spec|specialist|worker)[_\-\s]?\d+\b|\[REDACTED_OWNER\]",
     re.IGNORECASE,
 )
+_SCADG_REF_SCRUB_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:\[\s*)?@[PEFACDK](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*)(?:\s*\])?",
+)
+_INTERNAL_STAGE_TAG_RE = re.compile(
+    r"(?:#\s*)?\[(?:COMPUTED|PROMPT_FACT|EVIDENCE|DERIVED|SCADG)\]",
+    re.IGNORECASE,
+)
 
 
 def scrub_blind_output(text: str) -> str:
-    """Strip internal worker/specialist identifiers and condense horizontal spacing."""
+    """Strip internal worker/specialist identifiers & SCADG citations without altering prose numbers."""
     cleaned = AGENT_LEAK_SCRUB_RE.sub("", text)
+    cleaned = _SCADG_REF_SCRUB_RE.sub("", cleaned)
+    cleaned = _INTERNAL_STAGE_TAG_RE.sub("", cleaned)
+    # Remove empty parenthetical/bracket remnants left after stripping inline @node citations.
+    cleaned = re.sub(r"\(\s*(?:[,;]\s*)*\)", "", cleaned)
+    cleaned = re.sub(r"\[\s*(?:[,;]\s*)*\]", "", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned)
     return cleaned.strip()
+
+
+def extract_prompt_preview(prompt: str, max_len: int = 128) -> str:
+    """Return a clean single-line preview of a run's user prompt."""
+    collapsed = " ".join(prompt.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 1].rstrip() + "…"
+
+
+def compute_prompt_hash(prompt: str) -> str:
+    """Return a stable normalized short hash for matching Team/Baseline prompt pairs."""
+    normalized = " ".join(prompt.lower().split())
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
+
+
+def build_patch_diffs(
+    patches: list[StagedPatch],
+    backups: list[PatchBackup],
+) -> dict[str, dict[str, Any]]:
+    """Build structured line-numbered unified diffs comparing staged patches to backups."""
+    backup_by_path: dict[str, PatchBackup] = {}
+    for backup in backups:
+        # Earliest backup represents pre-run baseline state for that file.
+        backup_by_path.setdefault(backup.relative_path, backup)
+
+    diffs: dict[str, dict[str, Any]] = {}
+    for patch in patches:
+        backup = backup_by_path.get(patch.relative_path)
+        old_text = (
+            backup.previous_content
+            if backup is not None and backup.existed_before and backup.previous_content is not None
+            else ""
+        )
+        old_lines = old_text.splitlines()
+        new_lines = patch.new_content.splitlines()
+        raw_diff = list(
+            difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile=f"a/{patch.relative_path}",
+                tofile=f"b/{patch.relative_path}",
+                lineterm="",
+                n=3,
+            )
+        )
+        structured_lines: list[dict[str, Any]] = []
+        additions = 0
+        deletions = 0
+        old_ln = 0
+        new_ln = 0
+        for line in raw_diff:
+            if line.startswith("---") or line.startswith("+++"):
+                continue
+            if line.startswith("@@"):
+                hunk_match = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+                if hunk_match:
+                    old_ln = int(hunk_match.group(1))
+                    new_ln = int(hunk_match.group(2))
+                structured_lines.append(
+                    {"type": "hunk", "old_ln": None, "new_ln": None, "text": line}
+                )
+            elif line.startswith("+"):
+                additions += 1
+                structured_lines.append(
+                    {"type": "add", "old_ln": None, "new_ln": new_ln, "text": line[1:]}
+                )
+                new_ln += 1
+            elif line.startswith("-"):
+                deletions += 1
+                structured_lines.append(
+                    {"type": "del", "old_ln": old_ln, "new_ln": None, "text": line[1:]}
+                )
+                old_ln += 1
+            else:
+                text_val = line[1:] if line.startswith(" ") else line
+                structured_lines.append(
+                    {"type": "context", "old_ln": old_ln, "new_ln": new_ln, "text": text_val}
+                )
+                old_ln += 1
+                new_ln += 1
+
+        diffs[patch.patch_id] = {
+            "patch_id": patch.patch_id,
+            "relative_path": patch.relative_path,
+            "existed_before": bool(backup.existed_before) if backup is not None else False,
+            "has_backup": backup is not None,
+            "applied": patch.applied,
+            "additions": additions,
+            "deletions": deletions,
+            "lines": structured_lines,
+        }
+    return diffs
 
 
 def read_store_events(store: RunStoreProtocol, run_id: str) -> list[dict[str, Any]]:
@@ -139,7 +255,7 @@ def ensure_run_persisted(
 # Agents-free lightweight prose matcher aligned with `det_gate.NumericMatcher`
 # ---------------------------------------------------------------------------
 
-_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\},;]+", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]\},;]+", re.IGNORECASE)
 _NODE_REF_RE = re.compile(r"\[?@[PEFACDK][A-Za-z0-9_\-]*\]?")
 
 _STRUCTURAL_ID_RES: tuple[re.Pattern[str], ...] = (
@@ -163,8 +279,8 @@ _STRUCTURAL_ID_RES: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"(?<![\$€£¥\.\d\-])\b(?:1[0-2]|[1-9])\b"
         r"(?!(?:\s*%|\s*percent|\s*(?:k|m|b|t|thousand|million|billion|trillion)\b|"
-        r"\s*(?:usd|eur|gbp|jpy|ms|sec|s|min|hr|hrs|hours?|days?|weeks?|months?|years?|"
-        r"kg|g|mg|ml|l|gb|mb|kb|tb|mw|kw|bps)\b))"
+        r"\s*(?:usd|eur|gbp|jpy|ms|sec|secs|second|seconds|s|min|mins|minute|minutes|"
+        r"hr|hrs|hours?|days?|weeks?|months?|years?|kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|bytes?|bits?|pages?|mw|kw|bps)\b))"
         r"\s+(?:[A-Za-z\-]+\s+){0,2}"
         r"(?:steps?|risks?|options?|phases?|stages?|criteria|pillars?|tracks?|layers?|"
         r"recommendations?|scenarios?|factors?|categories|category|branches?|priorities|"
@@ -262,10 +378,10 @@ _RATIO_RE = re.compile(
 )
 _CURRENCY_NUM_RE = re.compile(
     _APPROX_PREFIX_RE
-    + r"(?:(?<![A-Za-z\d])(?P<neg>-)\s*)?"
-    + r"(?:(?P<sym>[\$€£¥])\s*|(?P<code>USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)\s+)"
+    + r"(?:(?<![A-Za-z\d])(?P<neg>-)[ \t]*)?"
+    + r"(?:(?P<sym>[\$€£¥])[ \t]*|(?P<code>USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)[ \t]+)"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    + r"(?:\s*(?P<scale>thousand|million|billion|trillion|[KMBT]\b))?",
+    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|[KMBT]\b))?",
     re.IGNORECASE,
 )
 _NUM_UNIT_RE = re.compile(
@@ -274,12 +390,15 @@ _NUM_UNIT_RE = re.compile(
     + r"(?P<neg>(?<![A-Za-z\d\.%])-)?"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     + r"(?:"
-    + r"\s*(?P<pct>%|percent\b|pct\b)"
-    + r"|\s*(?P<scale>thousand|million|billion|trillion)\b"
+    + r"[ \t]*(?P<pct>%|percent\b|pct\b)"
+    + r"|[ \t]*(?P<scale>thousand|million|billion|trillion)\b"
     + r"|(?P<short_scale>[KMBT])\b"
-    + r"|\s+(?P<unit>USD|EUR|GBP|JPY|ms|sec|secs|second|seconds|min|mins|minute|minutes|"
+    + r"|[ \t\-]+(?P<unit>(?:USD|EUR|GBP|JPY|ms|sec|secs|second|seconds|min|mins|minute|minutes|"
     + r"hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years|"
-    + r"kg|g|mg|ml|l|gb|mb|kb|tb|bytes?|bits?|mw|kw|w|bps|req/s|rps|qps|deg|degrees?|°)\b"
+    + r"kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|bytes?|bits?|(?:database[ \t]+)?pages?(?:/tx)?|mw|kw|w|bps|rps|qps|deg|degrees?|°)"
+    + r"(?:/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h|"
+    + r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|query|queries))?"
+    + r"|(?:(?:write|read)[ \t]+)?(?:transactions?|reqs?|ops?|tx|queries)/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h))\b"
     + r")",
     re.IGNORECASE,
 )
@@ -290,10 +409,10 @@ _WORD_NUM_TOKEN = (
 )
 _WORD_QUANTITY_RE = re.compile(
     _APPROX_PREFIX_RE
-    + rf"\b(?P<words>{_WORD_NUM_TOKEN}(?:[\s\-]+(?:and\s+)?{_WORD_NUM_TOKEN})*)"
-    + r"(?:\s+point\s+(?P<frac>(?:zero|one|two|three|four|five|six|seven|eight|nine)"
-    + r"(?:\s+(?:zero|one|two|three|four|five|six|seven|eight|nine))*))?"
-    + r"\s+(?P<tail>percent|%|thousand|million|billion|trillion)\b",
+    + rf"\b(?P<words>{_WORD_NUM_TOKEN}(?:[ \t\-]+(?:and[ \t]+)?{_WORD_NUM_TOKEN})*)"
+    + r"(?:[ \t]+point[ \t]+(?P<frac>(?:zero|one|two|three|four|five|six|seven|eight|nine)"
+    + r"(?:[ \t]+(?:zero|one|two|three|four|five|six|seven|eight|nine))*))?"
+    + r"[ \t]+(?P<tail>percent|%|thousand|million|billion|trillion)\b",
     re.IGNORECASE,
 )
 _STANDALONE_NUM_RE = re.compile(
@@ -301,7 +420,7 @@ _STANDALONE_NUM_RE = re.compile(
     + r"(?<![A-Za-z\d\.\-/])"
     + r"(?P<neg>-)?"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{2,})"
-    + r"(?![A-Za-z\d\.\-/])",
+    + r"(?!(?:[A-Za-z\d\./]|-\d))",
     re.IGNORECASE,
 )
 
@@ -331,6 +450,36 @@ def _normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]
         return value, _CURRENCY_SYMBOL_MAP[raw_u]
     if raw_u.upper() in _CURRENCY_CODES:
         return value, raw_u.upper()
+    _data_size_bytes: dict[str, float] = {
+        "byte": 1.0,
+        "bytes": 1.0,
+        "kib": 1024.0,
+        "mib": 1024.0**2,
+        "gib": 1024.0**3,
+        "tib": 1024.0**4,
+        "kb": 1_000.0,
+        "mb": 1_000_000.0,
+        "gb": 1_000_000_000.0,
+        "tb": 1_000_000_000_000.0,
+    }
+    _rate_den_seconds: dict[str, float] = {
+        "s": 1.0,
+        "min": 60.0,
+        "h": 3600.0,
+        "days": 86400.0,
+        "weeks": 604800.0,
+        "years": 31536000.0,
+    }
+    if "/" in raw_u:
+        num_part, den_part = raw_u.split("/", 1)
+        num_val, num_norm = _normalize_value_and_unit(value, num_part.strip())
+        _, den_norm = _normalize_value_and_unit(1.0, den_part.strip())
+        if num_norm and den_norm:
+            if den_norm in _rate_den_seconds:
+                return num_val / _rate_den_seconds[den_norm], f"{num_norm}/s"
+            return num_val, f"{num_norm}/{den_norm}"
+    if lower_u in _data_size_bytes:
+        return value * _data_size_bytes[lower_u], "bytes"
     if raw_u in {"K", "M", "B", "T"} or (len(lower_u) > 1 and lower_u in _SCALE_MAP):
         return value * _SCALE_MAP[lower_u], ""
     aliases = {
@@ -357,9 +506,20 @@ def _normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]
         "year": "years",
         "byte": "bytes",
         "bit": "bits",
+        "page": "pages",
+        "database page": "pages",
+        "database pages": "pages",
+        "transaction": "tx",
+        "transactions": "tx",
+        "write transaction": "tx",
+        "write transactions": "tx",
+        "read transaction": "tx",
+        "read transactions": "tx",
         "degree": "deg",
         "degrees": "deg",
         "°": "deg",
+        "rps": "req/s",
+        "qps": "query/s",
     }
     return value, aliases.get(lower_u, lower_u)
 
@@ -426,7 +586,7 @@ class LightweightProseMatcher:
     def extract_urls(self, text: str) -> list[str]:
         urls: list[str] = []
         for m in _URL_RE.finditer(text):
-            cleaned = m.group(0).rstrip(".,;:!?)]}\"'")
+            cleaned = m.group(0).rstrip(".,;:!?)]}\"'`")
             if cleaned:
                 urls.append(cleaned)
         return urls
@@ -567,8 +727,9 @@ class LightweightProseMatcher:
                 scale = _SCALE_MAP.get(scale_word, 1.0)
                 norm_val, norm_unit, unit = val * scale, "", ""
             else:
-                scale, unit = 1.0, unit_raw
+                unit = unit_raw
                 norm_val, norm_unit = _normalize_value_and_unit(val, unit_raw)
+                scale = abs(norm_val / val) if val != 0.0 and norm_val != val else 1.0
             _record(
                 LightweightQuantity(
                     raw_text=raw,
@@ -636,6 +797,22 @@ class LightweightProseMatcher:
         tol = max(half_ulp, 0.015 * abs(norm_val)) if extracted.is_approximate else half_ulp
         if abs(ext_val - norm_val) <= tol:
             return True
+        if (
+            not ext_unit
+            and extracted.scale_factor == 1.0
+            and target_unit.strip()
+            and norm_unit not in _CURRENCY_CODES
+            and (norm_unit == "bytes" or "/" in norm_unit)
+        ):
+            u_eps = 1e-6 * max(1.0, abs(target_value))
+            u_half = (
+                0.5 * (10.0 ** (-extracted.precision_decimals)) + u_eps
+                if extracted.precision_decimals >= 1
+                else u_eps
+            )
+            u_tol = max(u_half, 0.015 * abs(target_value)) if extracted.is_approximate else u_half
+            if abs(ext_val - target_value) <= u_tol:
+                return True
         if ext_unit == "%" and norm_unit in {"", "ratio", "fraction"}:
             if abs(ext_val - (norm_val * 100.0)) <= tol:
                 return True
@@ -704,7 +881,10 @@ __all__ = [
     "AGENT_LEAK_SCRUB_RE",
     "LightweightProseMatcher",
     "LightweightQuantity",
+    "build_patch_diffs",
+    "compute_prompt_hash",
     "ensure_run_persisted",
+    "extract_prompt_preview",
     "extract_verified_evidence_texts",
     "read_final_answer",
     "read_store_events",

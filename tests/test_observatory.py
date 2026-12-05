@@ -24,6 +24,7 @@ from chain_of_command.graph.models import (
     GraphSnapshot,
     MessageIntent,
     NodeStatus,
+    PatchBackup,
     PeerEnvelope,
     PromptFactNode,
     RejectionTicket,
@@ -353,5 +354,120 @@ async def test_fallback_comparator_matches_symmetric_and_streams_peer_message(
                         sse_lines.append(line)
         await sender
         assert "event: peer_message" in "\n".join(sse_lines)
+    finally:
+        store.close()
+
+
+def test_observatory_launch_cancel_diffs_blind_scrub_and_offline_fonts(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "obs_controls.db")
+    try:
+        _seed_store(store)
+        store.save_patch_backups(
+            [
+                PatchBackup(
+                    run_id="run_team_obs",
+                    relative_path="cfg.json",
+                    existed_before=True,
+                    previous_content='{"cap": 900000}\n',
+                )
+            ]
+        )
+        store.append_event(
+            "run_team_obs",
+            "run_completed",
+            {"final_answer": "Budget cap remains $1.2M [@F1] # [COMPUTED] per spec_1."},
+        )
+
+        # 1. Read-only mode reports capabilities=False and returns 501 on launch/cancel
+        ro_app = create_observatory_app(store, comparator=SymmetricComparator())
+        with TestClient(ro_app) as ro_client:
+            assert ro_client.get("/favicon.ico").status_code == 200
+            assert ro_client.get("/static/fonts/barlow-700.woff2").status_code == 200
+            assert ro_client.get("/static/fonts/jetbrains-mono-500.woff2").status_code == 200
+            assert ro_client.get("/api/capabilities").json()["can_launch"] is False
+            assert ro_client.post("/api/runs/launch", json={"prompt": "test"}).status_code == 501
+            assert ro_client.post("/api/runs/run_team_obs/cancel").status_code == 501
+
+            runs_payload = ro_client.get("/api/runs").json()["runs"]
+            assert any(r["prompt_preview"] for r in runs_payload)
+            assert any(r["prompt_hash"] for r in runs_payload)
+
+            detail = ro_client.get("/api/runs/run_team_obs").json()
+            assert "view-verdict" in ro_client.get("/").text
+            assert detail["prose_audit"]["unbacked_figures_count"] == 0
+            p1_diff = detail["patch_diffs"]["p1"]
+            assert p1_diff["has_backup"] is True
+            assert p1_diff["additions"] == 1
+            assert p1_diff["deletions"] == 1
+
+            # Blind comparison scrubs @F1, # [COMPUTED], and spec_1 while keeping $1.2M intact
+            cmp_data = ro_client.get("/api/compare?team=run_team_obs&baseline=run_base_obs").json()
+            assert cmp_data["prompt_match"] is True
+            team_col = "A" if cmp_data["label_mapping"]["A"] == "team" else "B"
+            team_blind = cmp_data["responses"][team_col]
+            assert "$1.2M" in team_blind
+            assert "@F1" not in team_blind
+            assert "[COMPUTED]" not in team_blind
+            assert "spec_1" not in team_blind
+
+        # 2. Wired launch/cancel callbacks work cleanly while preserving import isolation
+        launched_payloads: list[dict[str, object]] = []
+        cancelled_ids: list[str] = []
+
+        async def _fake_launcher(payload: dict[str, object]) -> dict[str, object]:
+            if payload.get("workspace_path") == "/etc":
+                raise PermissionError("Escapes workspace_root")
+            launched_payloads.append(payload)
+            return {
+                "mode": payload["mode"],
+                "run_ids": ["run_new_123"],
+                "primary_run_id": "run_new_123",
+            }
+
+        async def _fake_canceller(run_id: str) -> dict[str, object]:
+            cancelled_ids.append(run_id)
+            return {"run_id": run_id, "cancelled": True, "state": "CANCELLED"}
+
+        live_app = create_observatory_app(
+            store,
+            comparator=SymmetricComparator(),
+            run_launcher=_fake_launcher,
+            run_canceller=_fake_canceller,
+            runtime_defaults={"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+        )
+        with TestClient(live_app) as client:
+            caps = client.get("/api/capabilities").json()
+            assert caps["can_launch"] is True
+            assert caps["can_cancel"] is True
+
+            assert client.post("/api/runs/launch", json={"prompt": "   "}).status_code == 400
+            assert (
+                client.post(
+                    "/api/runs/launch",
+                    json={"prompt": "hello", "mode": "invalid"},
+                ).status_code
+                == 400
+            )
+            assert (
+                client.post(
+                    "/api/runs/launch",
+                    json={"prompt": "hello", "workspace_path": "/etc"},
+                ).status_code
+                == 403
+            )
+
+            ok = client.post(
+                "/api/runs/launch",
+                json={"prompt": "Verify 2+2", "mode": "ab_pair"},
+            )
+            assert ok.status_code == 202
+            assert ok.json()["primary_run_id"] == "run_new_123"
+            assert launched_payloads[0]["mode"] == "ab_pair"
+
+            cancel_ok = client.post("/api/runs/run_team_obs/cancel")
+            assert cancel_ok.status_code == 200
+            assert cancel_ok.json()["cancelled"] is True
+            assert cancelled_ids == ["run_team_obs"]
+            assert client.post("/api/runs/missing_id/cancel").status_code == 404
     finally:
         store.close()

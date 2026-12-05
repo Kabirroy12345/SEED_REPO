@@ -20,7 +20,13 @@ from chain_of_command.contracts import (
     RunStoreProtocol,
     WebToolsProtocol,
 )
-from chain_of_command.graph.models import GraphDelta, RunResult, RunState, RunStatus
+from chain_of_command.graph.models import (
+    GraphDelta,
+    PromptFactNode,
+    RunResult,
+    RunState,
+    RunStatus,
+)
 from chain_of_command.graph.projector import PromptProjector
 from chain_of_command.graph.scadg import SCADGEngine
 from chain_of_command.llm.client import LLMClient
@@ -142,11 +148,22 @@ class RunOrchestrator:
                 run_id=rid,
                 workspace_listing=workspace_listing,
             )
+            intake_prompt_facts = list(plan.prompt_facts)
+            if prompt.strip() and not any(pf.id == "P0" for pf in intake_prompt_facts):
+                intake_prompt_facts.insert(
+                    0,
+                    PromptFactNode(
+                        id="P0",
+                        quote=prompt,
+                        span_start=0,
+                        span_end=len(prompt),
+                    ),
+                )
             await scadg.commit_delta(
                 GraphDelta(
                     agent_id="lead",
                     task_id="intake",
-                    prompt_facts=plan.prompt_facts,
+                    prompt_facts=intake_prompt_facts,
                     constraints=plan.constraints,
                 )
             )

@@ -163,6 +163,8 @@ class DAGScheduler:
             stale_triggered_nodes: list[str] = []
             occ_retries = 0
             draft_ids_to_clean: set[str] = set()
+            clean_prior_ids: set[str] = set()
+            rejected_ever_ids: set[str] = set()
 
             while True:
                 if task.status != TaskStatus.REWORK:
@@ -262,12 +264,25 @@ class DAGScheduler:
 
                 if decision.action == LoopActionType.ACCEPT:
                     current_set = set(submitted_ids)
-                    status_updates: dict[str, NodeStatus] = {
-                        nid: NodeStatus.VERIFIED for nid in submitted_ids
+                    snap_accept = self._scadg.get_snapshot()
+                    status_by_id = {
+                        getattr(n, "id", ""): getattr(n, "status", None)
+                        for n in iter_snapshot_nodes(snap_accept)
+                        if getattr(n, "id", None)
                     }
-                    # Reject abandoned draft nodes from earlier failed attempts of this task
-                    for stale_draft in draft_ids_to_clean - current_set:
-                        status_updates[stale_draft] = NodeStatus.REJECTED
+                    clean_alive = {
+                        nid
+                        for nid in (clean_prior_ids - rejected_ever_ids)
+                        if status_by_id.get(nid) not in {NodeStatus.STALE, NodeStatus.REJECTED}
+                    }
+                    promote_ids = current_set | clean_alive
+                    status_updates: dict[str, NodeStatus] = {
+                        nid: NodeStatus.VERIFIED for nid in promote_ids
+                    }
+                    # Reject only failed or superseded draft nodes from earlier attempts.
+                    for stale_draft in draft_ids_to_clean - promote_ids:
+                        if status_by_id.get(stale_draft) != NodeStatus.STALE:
+                            status_updates[stale_draft] = NodeStatus.REJECTED
                     stale_from_cleanup = await self._scadg.set_node_statuses(
                         status_updates,
                         parametric_verified_ids=promoted_param_ids,
@@ -280,14 +295,30 @@ class DAGScheduler:
                         self._store.append_event,
                         self._run_id,
                         "node_committed",
-                        {"task_id": task.task_id, "node_ids": submitted_ids},
+                        {"task_id": task.task_id, "node_ids": sorted(promote_ids)},
                     )
                     return stale_triggered_nodes
 
                 if decision.action == LoopActionType.REWORK and not self._budget.exhausted():
                     await self._scadg.record_rejections(valid_tickets)
-                    # Reject failed draft nodes so unverified prose/figures cannot leak downstream.
-                    if submitted_ids:
+                    submitted_set = set(submitted_ids)
+                    failed_targets = {
+                        t.target_node_id for t in valid_tickets if t.target_node_id in submitted_set
+                    }
+                    if failed_targets:
+                        for claim in spec_res.delta.claims:
+                            if any(sid in failed_targets for sid in claim.supported_by):
+                                failed_targets.add(claim.id)
+                        for dec in spec_res.delta.decisions:
+                            if any(sid in failed_targets for sid in dec.rationale_ids):
+                                failed_targets.add(dec.id)
+                        rejected_ever_ids.update(failed_targets)
+                        clean_prior_ids.update(submitted_set - failed_targets)
+                        await self._scadg.set_node_statuses(
+                            {nid: NodeStatus.REJECTED for nid in failed_targets}
+                        )
+                    elif submitted_ids:
+                        rejected_ever_ids.update(submitted_set)
                         await self._scadg.set_node_statuses(
                             {nid: NodeStatus.REJECTED for nid in submitted_ids}
                         )

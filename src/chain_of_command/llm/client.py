@@ -260,13 +260,20 @@ class LLMClient:
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         last_exc: Exception | None = None
-        for attempt in range(self._max_retries):
+        is_prod_delay = self._retry_delay >= 0.1
+        max_429_attempts = max(self._max_retries, 7) if is_prod_delay else max(self._max_retries, 5)
+        attempt = 0
+        while attempt < max_429_attempts:
             try:
                 resp = await self._http.post(url, headers=headers, json=payload)
-                if resp.status_code in _RETRY_STATUS_CODES and attempt + 1 < self._max_retries:
+                retry_limit = max_429_attempts if resp.status_code == 429 else self._max_retries
+                if resp.status_code in _RETRY_STATUS_CODES and attempt + 1 < retry_limit:
                     backoff = self._retry_delay * (2**attempt)
+                    if resp.status_code == 429 and is_prod_delay:
+                        backoff = min(max(backoff, 5.0 * (attempt + 1)), 25.0)
                     retry_after = _parse_retry_after(resp.headers.get("retry-after"))
                     await asyncio.sleep(max(backoff, retry_after or 0.0))
+                    attempt += 1
                     continue
                 resp.raise_for_status()
                 data = resp.json()
@@ -278,6 +285,7 @@ class LLMClient:
                 if attempt + 1 >= self._max_retries:
                     raise
                 await asyncio.sleep(self._retry_delay * (2**attempt))
+                attempt += 1
         assert last_exc is not None
         raise last_exc
 

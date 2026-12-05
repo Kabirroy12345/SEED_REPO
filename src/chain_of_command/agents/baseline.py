@@ -146,6 +146,24 @@ class SingleAgentBaseline:
         except Exception as exc:
             return f"Tool error ({tool_name}): {type(exc).__name__}: {exc}"
 
+    @staticmethod
+    def _extract_tool_calls(payload: dict[str, Any] | None) -> list[tuple[str, dict[str, Any]]]:
+        if not payload or "final_answer" in payload:
+            return []
+        raw_batch = payload.get("tool_calls")
+        items = raw_batch if isinstance(raw_batch, list) else [payload]
+        calls: list[tuple[str, dict[str, Any]]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_name = item.get("tool") or item.get("name") or item.get("function")
+            if isinstance(raw_name, str) and raw_name.strip():
+                raw_args = item.get("args") or item.get("arguments") or item.get("input") or {}
+                calls.append(
+                    (raw_name.strip(), dict(raw_args) if isinstance(raw_args, dict) else {})
+                )
+        return calls
+
     async def run(
         self,
         prompt: str,
@@ -169,7 +187,10 @@ class SingleAgentBaseline:
             phase="initializing",
             started_at=started_at,
         )
-        self._store.create_run(status, prompt)
+        if self._store.get_run_status(rid) is None:
+            self._store.create_run(status, prompt)
+        else:
+            self._store.update_run_status(status)
         self._store.append_event(
             rid,
             "run_started",
@@ -251,7 +272,9 @@ class SingleAgentBaseline:
         ]
 
         try:
-            for turn in range(self._max_turns):
+            turn = 0
+            empty_retries = 0
+            while turn < self._max_turns:
                 tools_allowed = turn < self._max_turns - 1
                 progress = round(min(0.85, 0.1 + 0.75 * ((turn + 1) / self._max_turns)), 3)
                 status = status.model_copy(
@@ -276,31 +299,27 @@ class SingleAgentBaseline:
 
                 parsed = extract_thought_and_payload(resp)
                 payload = parsed.payload if isinstance(parsed.payload, dict) else None
+                tool_calls = self._extract_tool_calls(payload) if tools_allowed else []
 
-                if (
-                    tools_allowed
-                    and payload
-                    and isinstance(payload.get("tool"), str)
-                    and payload["tool"].strip()
-                ):
-                    tool_name = payload["tool"].strip()
-                    raw_args = payload.get("args") or payload.get("arguments") or {}
-                    tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
-
-                    self._store.append_event(
-                        rid,
-                        "baseline_tool_call",
-                        {"turn": turn + 1, "tool": tool_name, "args": list(tool_args.keys())},
-                    )
-                    observation = await self._dispatch_tool(
-                        tool_name,
-                        tool_args,
-                        ws=ws,
-                        sandbox=sandbox,
-                        web=web,
-                        scadg=scadg,
-                    )
-                    messages.append({"role": "assistant", "content": resp.text or parsed.reasoning})
+                if tool_calls:
+                    observations: list[str] = []
+                    for tool_name, tool_args in tool_calls:
+                        self._store.append_event(
+                            rid,
+                            "baseline_tool_call",
+                            {"turn": turn + 1, "tool": tool_name, "args": list(tool_args.keys())},
+                        )
+                        observation = await self._dispatch_tool(
+                            tool_name,
+                            tool_args,
+                            ws=ws,
+                            sandbox=sandbox,
+                            web=web,
+                            scadg=scadg,
+                        )
+                        observations.append(f"TOOL_RESULT ({tool_name}):\n{observation}")
+                    assistant_msg = (resp.text or parsed.reasoning).strip() or json.dumps(payload)
+                    messages.append({"role": "assistant", "content": assistant_msg})
                     next_is_final = (turn + 1) >= (self._max_turns - 1)
                     suffix = (
                         "\n\nFinal turn reached: do not call further tools. "
@@ -311,15 +330,28 @@ class SingleAgentBaseline:
                     messages.append(
                         {
                             "role": "user",
-                            "content": f"TOOL_RESULT ({tool_name}):\n{observation}{suffix}",
+                            "content": "\n\n".join(observations) + suffix,
                         }
                     )
+                    turn += 1
                     continue
 
                 if payload and "final_answer" in payload:
                     final_answer = str(payload["final_answer"]).strip()
                 else:
                     final_answer = (resp.text or parsed.reasoning).strip()
+                if not final_answer and empty_retries < 2 and self._max_turns > 1:
+                    empty_retries += 1
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous response was empty. "
+                                "Please provide your complete final answer or invoke an allowed tool."
+                            ),
+                        }
+                    )
+                    continue
                 break
 
             await ws.flush_pending_commits()

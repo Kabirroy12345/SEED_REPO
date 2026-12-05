@@ -1,204 +1,673 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Chain of Command — Live Observatory</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chain of Command — Observatory</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark">CoC</span>
-        <div>
-          <h1>Chain of Command Observatory</h1>
-          <p class="subtitle">SCADG Shared State · Verification Loops · Symmetric Blind A/B</p>
+  <a class="skip-link" href="#main-workbench">Skip to workbench</a>
+
+  <!-- Unified 2px geometric wayfinding SVG icon sprite -->
+  <svg class="svg-sprite" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="ic-arrow-right" viewBox="0 0 24 24">
+        <path d="M4 12h15m-6-6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+      </symbol>
+      <symbol id="ic-arrow-up" viewBox="0 0 24 24">
+        <path d="M12 20V5m-6 6 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+      </symbol>
+      <symbol id="ic-arrow-down" viewBox="0 0 24 24">
+        <path d="M12 4v15m-6-6 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+      </symbol>
+      <symbol id="ic-chevron-right" viewBox="0 0 24 24">
+        <path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+      </symbol>
+      <symbol id="ic-chevron-down" viewBox="0 0 24 24">
+        <path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+      </symbol>
+      <symbol id="ic-arrow-left" viewBox="0 0 24 24">
+        <path d="M20 12H5m6-6-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+      </symbol>
+      <symbol id="ic-plus" viewBox="0 0 24 24">
+        <path d="M12 4v16M4 12h16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/>
+      </symbol>
+      <symbol id="ic-stop" viewBox="0 0 24 24">
+        <rect x="6" y="6" width="12" height="12" fill="currentColor"/>
+      </symbol>
+      <symbol id="ic-check" viewBox="0 0 24 24">
+        <path d="M4.5 12.5 9.5 17.5 19.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"/>
+      </symbol>
+      <symbol id="ic-cross" viewBox="0 0 24 24">
+        <path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/>
+      </symbol>
+      <symbol id="ic-loop" viewBox="0 0 24 24">
+        <path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.7 5.6L4 15.5M4 20v-4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter"/>
+      </symbol>
+      <symbol id="ic-search" viewBox="0 0 24 24">
+        <circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2.2"/>
+        <path d="m15.2 15.2 4.8 4.8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/>
+      </symbol>
+      <symbol id="ic-sun" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2.2"/>
+        <path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square"/>
+      </symbol>
+      <symbol id="ic-moon" viewBox="0 0 24 24">
+        <path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="miter"/>
+      </symbol>
+      <symbol id="ic-menu" viewBox="0 0 24 24">
+        <path d="M3 6h18M3 12h18M3 18h18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/>
+      </symbol>
+      <symbol id="ic-eye" viewBox="0 0 24 24">
+        <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z" fill="none" stroke="currentColor" stroke-width="2.1"/>
+        <circle cx="12" cy="12" r="2.8" fill="currentColor"/>
+      </symbol>
+      <symbol id="ic-eye-off" viewBox="0 0 24 24">
+        <path d="M3 3l18 18M9.9 5.3A10.6 10.6 0 0 1 12 5.5c6.2 0 10 6.5 10 6.5a17 17 0 0 1-3.3 4.1M6.4 6.4A17 17 0 0 0 2 12s3.8 6.5 10 6.5a10.4 10.4 0 0 0 3.7-.7" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square"/>
+      </symbol>
+      <symbol id="ic-shuffle" viewBox="0 0 24 24">
+        <path d="M3 7h4l10 10h4M17 4l4 3-4 3M3 17h4l3-3M14 10l3-3h4M17 14l4 3-4 3" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter"/>
+      </symbol>
+      <symbol id="ic-copy" viewBox="0 0 24 24">
+        <rect x="9" y="9" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.1"/>
+        <path d="M5 15H4V4h11v1" fill="none" stroke="currentColor" stroke-width="2.1"/>
+      </symbol>
+      <symbol id="ic-inspect" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="16" fill="none" stroke="currentColor" stroke-width="2.1"/>
+        <path d="M14 4v16" fill="none" stroke="currentColor" stroke-width="2.1"/>
+      </symbol>
+    </defs>
+  </svg>
+
+  <!-- Overhead Wayfinding Command Band -->
+  <header class="sign-band" role="banner">
+    <div class="sign-left">
+      <button
+        type="button"
+        id="btn-concourse-toggle"
+        class="btn-picto mobile-only"
+        aria-label="Toggle run archive"
+        aria-controls="concourse-rail"
+        aria-expanded="false"
+      >
+        <svg class="ic" aria-hidden="true"><use href="#ic-menu"/></svg>
+      </button>
+      <div class="picto-tile" aria-hidden="true">
+        <svg class="ic ic-lg"><use href="#ic-arrow-right"/></svg>
+      </div>
+      <div id="header-gate-code" class="gate-code" aria-label="Active run code">--</div>
+      <div class="sign-identity">
+        <h1 id="header-run-title" class="sign-title">Chain of Command Observatory</h1>
+        <p id="header-run-meta" class="sign-sub">Select a run from the concourse or launch a new verification run</p>
+      </div>
+    </div>
+
+    <span id="header-verdict-pill" class="signal-tag" role="status" aria-live="polite">
+      <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-check"/></svg>
+      <span id="header-verdict-text">IDLE</span>
+    </span>
+
+    <div class="sign-right">
+
+      <button type="button" id="btn-cancel-run" class="btn-sign btn-danger" aria-label="Cancel active run" hidden>
+        <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-stop"/></svg></span>
+        <span>Cancel Run</span>
+      </button>
+
+      <button type="button" id="btn-launch-open" class="btn-sign btn-primary" aria-label="Launch verification run">
+        <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-plus"/></svg></span>
+        <span>Launch Run</span>
+      </button>
+
+      <button
+        type="button"
+        id="btn-inspector-toggle"
+        class="btn-picto tablet-only"
+        aria-label="Toggle proof plate inspector"
+        aria-controls="proof-rail"
+        aria-expanded="false"
+      >
+        <svg class="ic" aria-hidden="true"><use href="#ic-inspect"/></svg>
+      </button>
+
+      <button
+        type="button"
+        id="btn-theme-toggle"
+        class="btn-picto"
+        aria-label="Switch to Night Split-Flap board"
+        title="Toggle Daylight / Night Split-Flap board"
+      >
+        <svg id="theme-icon" class="ic" aria-hidden="true"><use href="#ic-moon"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Sub-Navigation Corridor Bar -->
+  <nav class="sub-nav" aria-label="Observatory bays">
+    <div class="nav-tabs" role="tablist" aria-label="Verification views">
+      <button
+        type="button"
+        role="tab"
+        id="tab-verdict"
+        class="nav-tab active"
+        data-view="verdict"
+        aria-selected="true"
+        aria-controls="view-verdict"
+      >
+        <span>Verdict Bay</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-dag"
+        class="nav-tab"
+        data-view="dag"
+        aria-selected="false"
+        aria-controls="view-dag"
+      >
+        <span>DAG Corridors</span>
+        <span id="count-dag" class="tab-count">(0)</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-scadg"
+        class="nav-tab"
+        data-view="scadg"
+        aria-selected="false"
+        aria-controls="view-scadg"
+      >
+        <span>SCADG Proofs</span>
+        <span id="count-scadg" class="tab-count">(0)</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-comms"
+        class="nav-tab"
+        data-view="comms"
+        aria-selected="false"
+        aria-controls="view-comms"
+      >
+        <span>P2P Comms</span>
+        <span id="count-comms" class="tab-count">(0)</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-rework"
+        class="nav-tab"
+        data-view="rework"
+        aria-selected="false"
+        aria-controls="view-rework"
+      >
+        <span>Rework &amp; Diffs</span>
+        <span id="count-rework" class="tab-count">(0)</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-compare"
+        class="nav-tab"
+        data-view="compare"
+        aria-selected="false"
+        aria-controls="view-compare"
+      >
+        <span>Blind A/B Gate</span>
+      </button>
+    </div>
+
+    <div class="sub-nav-status">
+      <span id="sse-indicator" class="board-telemetry" role="status" aria-live="polite">
+        <span class="telemetry-dot" aria-hidden="true"></span>
+        <span id="sse-text">SNAPSHOT SYNCED</span>
+      </span>
+      <span id="backup-indicator" class="board-telemetry board-telemetry-accent" hidden>
+        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-loop"/></svg>
+        <span id="backup-text">BACKUP READY</span>
+      </span>
+      <button
+        type="button"
+        id="btn-desktop-concourse"
+        class="btn-nav-rail desktop-only"
+        aria-label="Toggle Run Concourse sidebar"
+        aria-pressed="false"
+        title="Collapse or expand Run Concourse ([)"
+      >
+        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-menu"/></svg>
+        <span>Runs</span>
+      </button>
+      <button
+        type="button"
+        id="btn-desktop-inspector"
+        class="btn-nav-rail desktop-only"
+        aria-label="Toggle Proof Plate Inspector sidebar"
+        aria-pressed="false"
+        title="Collapse or expand Proof Plate Inspector (])"
+      >
+        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-inspect"/></svg>
+        <span>Proof Rail</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Mobile backdrop for slide-over rails -->
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
+  <!-- 3-Column Concourse Shell -->
+  <div id="workbench-grid" class="workbench-grid">
+    <!-- Left Rail: Run Archive Concourse -->
+    <aside id="concourse-rail" class="concourse-rail" aria-label="Run archive">
+      <div class="rail-header">
+        <h2 class="rail-title">Run Concourse <span id="runs-total-count" class="inline-count">(0)</span></h2>
+        <div class="rail-header-actions">
+          <button type="button" id="btn-refresh-runs" class="btn-ghost-sm" title="Refresh runs" aria-label="Refresh run list">
+            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-loop"/></svg>
+          </button>
+          <button type="button" id="btn-concourse-close" class="btn-ghost-sm mobile-only" aria-label="Close run archive">
+            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-cross"/></svg>
+          </button>
         </div>
       </div>
-      <div class="topbar-controls">
-        <span id="sse-badge" class="pill pill-muted">Idle</span>
-        <button id="refresh-btn" class="btn btn-secondary" type="button">Refresh</button>
-        <button id="theme-toggle" class="btn btn-secondary" type="button">Light Mode</button>
-      </div>
-    </header>
 
-    <div class="workspace">
-      <aside class="sidebar">
-        <div class="sidebar-header">
-          <h2>Runs</h2>
-          <span id="runs-count" class="count-badge">0</span>
+      <div class="concourse-controls">
+        <label class="search-wrap">
+          <span class="sr-only">Filter runs by prompt, model, or run ID</span>
+          <svg class="ic ic-sm search-ic" aria-hidden="true"><use href="#ic-search"/></svg>
+          <input
+            type="search"
+            id="run-search"
+            class="field-input"
+            placeholder="Filter prompt, ID, or model…"
+            autocomplete="off"
+          />
+        </label>
+        <div class="filter-pills" role="group" aria-label="Run type filter">
+          <button type="button" class="filter-pill active" data-run-filter="all">All</button>
+          <button type="button" class="filter-pill" data-run-filter="team">Team</button>
+          <button type="button" class="filter-pill" data-run-filter="baseline">Baseline</button>
         </div>
-        <div id="runs-list" class="runs-list"></div>
-      </aside>
+      </div>
 
-      <main class="main-panel">
-        <section id="run-header-card" class="summary-strip">
-          <div class="metric-card">
-            <span class="metric-label">Active Run</span>
-            <strong id="meta-run-id">—</strong>
+      <ul id="run-list" class="run-list" aria-label="Recorded runs"></ul>
+    </aside>
+
+    <!-- Center Bay: Active Verification Surface -->
+    <main id="main-workbench" class="center-bay" tabindex="-1">
+      <!-- Route Strip: 4-Stage Pipeline Wayfinding -->
+      <section id="route-strip" class="route-strip" aria-label="Verification pipeline summary">
+        <button type="button" class="route-step" data-jump-view="dag">
+          <span class="route-step-top">
+            <span class="route-step-label">01 PLAN</span>
+            <svg class="ic ic-xs route-step-arrow" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+          </span>
+          <strong id="stage-plan-val" class="route-step-val">0 Tasks</strong>
+          <span id="stage-plan-sub" class="route-step-sub">DAG schedule</span>
+        </button>
+        <button type="button" class="route-step" data-jump-view="scadg">
+          <span class="route-step-top">
+            <span class="route-step-label">02 EVIDENCE</span>
+            <svg class="ic ic-xs route-step-arrow" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+          </span>
+          <strong id="stage-evidence-val" class="route-step-val">0 Proofs</strong>
+          <span id="stage-evidence-sub" class="route-step-sub">Sandbox &amp; files</span>
+        </button>
+        <button type="button" class="route-step" data-jump-view="rework">
+          <span class="route-step-top">
+            <span class="route-step-label">03 AUDIT</span>
+            <svg class="ic ic-xs route-step-arrow" aria-hidden="true"><use href="#ic-loop"/></svg>
+          </span>
+          <strong id="stage-audit-val" class="route-step-val">0 Tickets</strong>
+          <span id="stage-audit-sub" class="route-step-sub">Rework &amp; patches</span>
+        </button>
+        <button type="button" class="route-step" data-jump-view="verdict">
+          <span class="route-step-top">
+            <span class="route-step-label">04 VERDICT</span>
+            <svg class="ic ic-xs route-step-arrow" aria-hidden="true"><use href="#ic-check"/></svg>
+          </span>
+          <strong id="stage-verdict-val" class="route-step-val">--</strong>
+          <span id="stage-verdict-sub" class="route-step-sub">Prose grounding</span>
+        </button>
+      </section>
+
+      <!-- Active Run Error / Live Banner -->
+      <section id="run-alert-banner" class="alert-band" role="alert" hidden></section>
+
+      <!-- VIEW 1 (Default): Verdict Bay -->
+      <section id="view-verdict" class="bay-panel active" role="tabpanel" aria-labelledby="tab-verdict">
+        <div id="prompt-sheet" class="sheet sheet-prompt">
+          <div class="sheet-summary">
+            <button
+              type="button"
+              id="btn-prompt-toggle"
+              class="btn-prompt-toggle"
+              aria-expanded="true"
+              aria-controls="verdict-prompt-body"
+            >
+              <span class="sheet-summary-title">Task Prompt</span>
+              <span id="prompt-toggle-hint" class="mono-meta">Hide</span>
+            </button>
+            <div class="sheet-summary-actions">
+              <button type="button" id="btn-copy-prompt" class="btn-inline-action" title="Copy prompt text">
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
+                <span>Copy</span>
+              </button>
+              <button type="button" id="btn-relaunch-prompt" class="btn-inline-action" title="Open launcher pre-filled with this prompt">
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-loop"/></svg>
+                <span>Re-run</span>
+              </button>
+            </div>
           </div>
-          <div class="metric-card">
-            <span class="metric-label">State / Phase</span>
-            <strong id="meta-state">—</strong>
+          <div id="verdict-prompt-body" class="prompt-body"></div>
+        </div>
+
+        <article class="sheet sheet-verdict">
+          <div class="sheet-head">
+            <h2 class="sheet-heading">Synthesized Output &amp; Proof Citations</h2>
+            <div class="sheet-head-meta">
+              <span id="verdict-audit-summary" class="mono-meta"></span>
+              <button type="button" id="btn-copy-answer" class="btn-inline-action" title="Copy final answer">
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
+                <span>Copy Answer</span>
+              </button>
+            </div>
           </div>
-          <div class="metric-card">
-            <span class="metric-label">Profile / Model</span>
-            <strong id="meta-model">—</strong>
+
+          <div id="verdict-live-board" class="split-flap-board" hidden></div>
+          <div id="verdict-deliverables" class="deliverables-strip" hidden></div>
+          <div id="verdict-markdown" class="prose-reading"></div>
+
+          <div id="verdict-figures-bar" class="grounded-strip" hidden>
+            <h3 class="sub-heading">Verified Quantities &amp; Proof Anchors</h3>
+            <div id="verdict-figures-list" class="anchor-chip-row"></div>
           </div>
-          <div class="metric-card">
-            <span class="metric-label">LLM Calls / Tokens</span>
-            <strong id="meta-tokens">—</strong>
+        </article>
+      </section>
+
+      <!-- VIEW 2: DAG Corridors -->
+      <section id="view-dag" class="bay-panel" role="tabpanel" aria-labelledby="tab-dag" hidden>
+        <section class="bay-section">
+          <header class="bay-section-head">
+            <h2 class="sheet-heading">Command DAG Corridors</h2>
+            <div class="dag-legend" aria-label="Task status legend">
+              <span class="legend-item"><span class="legend-swatch sw-verified"></span>Verified</span>
+              <span class="legend-item"><span class="legend-swatch sw-running"></span>Running</span>
+              <span class="legend-item"><span class="legend-swatch sw-rework"></span>Rework / Backed Off</span>
+              <span class="legend-item"><span class="legend-swatch sw-failed"></span>Failed</span>
+              <span class="legend-item"><span class="legend-swatch sw-pending"></span>Pending</span>
+            </div>
+          </header>
+          <div id="dag-canvas-wrap" class="dag-canvas-wrap">
+            <svg id="dag-svg" class="dag-svg" role="img" aria-label="Task dependency DAG"></svg>
           </div>
-          <div class="metric-card">
-            <span class="metric-label">SCADG Nodes</span>
-            <strong id="meta-nodes">—</strong>
-          </div>
+          <div id="dag-empty" class="empty-bay" hidden></div>
         </section>
+      </section>
 
-        <nav class="view-tabs" role="tablist">
-          <button class="tab-btn active" data-view="dag" type="button">1. Command DAG</button>
-          <button class="tab-btn" data-view="scadg" type="button">2. SCADG Explorer</button>
-          <button class="tab-btn" data-view="comms" type="button">3. P2P Comms Stream</button>
-          <button class="tab-btn" data-view="rework" type="button">4. Verification &amp; Rework</button>
-          <button class="tab-btn" data-view="compare" type="button">5. Blind A/B Scorecard</button>
-        </nav>
-
-        <!-- View 1: Command DAG -->
-        <section id="view-dag" class="view-panel active" aria-label="Command DAG View">
-          <div class="panel-header">
-            <div>
-              <h2>Command DAG &amp; Verification Barriers</h2>
-              <p class="muted">Live specialist lanes, dependency edges, rework cycles, and ATMS STALE cascades.</p>
-            </div>
-            <div class="legend-row">
-              <span class="legend-chip status-PENDING">PENDING</span>
-              <span class="legend-chip status-RUNNING">RUNNING</span>
-              <span class="legend-chip status-AUDITING">AUDITING</span>
-              <span class="legend-chip status-REWORK">REWORK</span>
-              <span class="legend-chip status-STALE">STALE</span>
-              <span class="legend-chip status-VERIFIED">VERIFIED</span>
+      <!-- VIEW 3: SCADG Proofs -->
+      <section id="view-scadg" class="bay-panel" role="tabpanel" aria-labelledby="tab-scadg" hidden>
+        <div class="sheet">
+          <div class="sheet-head">
+            <h2 class="sheet-heading">SCADG Epistemic Proof Ledger <span id="scadg-disclosure" class="inline-count"></span></h2>
+            <div class="scadg-trace-controls">
+              <button type="button" id="btn-clear-trace" class="btn-inline-action" hidden>
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-cross"/></svg>
+                <span>Clear Proof Trace</span>
+              </button>
             </div>
           </div>
-          <div class="split-grid">
-            <div class="svg-stage">
-              <svg id="dag-svg" viewBox="0 0 920 420" preserveAspectRatio="xMidYMid meet"></svg>
-            </div>
-            <aside class="inspector-drawer" id="dag-inspector">
-              <h3>Task Inspector</h3>
-              <p class="muted">Click any DAG task node to inspect meta-skill, checklists, and rework state.</p>
-            </aside>
-          </div>
-        </section>
 
-        <!-- View 2: SCADG Graph Explorer -->
-        <section id="view-scadg" class="view-panel" aria-label="SCADG Graph Explorer">
-          <div class="panel-header">
-            <div>
-              <h2>SCADG Fact-Assumption-Decision Graph</h2>
-              <p class="muted">Color-coded by epistemic tier and provenance status with Python/Z3 proof inspection.</p>
-            </div>
-            <div class="filter-row" id="scadg-filters">
-              <button class="filter-chip active" data-kind="ALL" type="button">All</button>
-              <button class="filter-chip" data-kind="PROMPT_FACT" type="button">Prompt Facts</button>
-              <button class="filter-chip" data-kind="EVIDENCE" type="button">Evidence</button>
-              <button class="filter-chip" data-kind="FIGURE" type="button">Figures</button>
-              <button class="filter-chip" data-kind="ASSUMPTION" type="button">Assumptions</button>
-              <button class="filter-chip" data-kind="CLAIM" type="button">Claims</button>
-              <button class="filter-chip" data-kind="DECISION" type="button">Decisions</button>
-              <button class="filter-chip" data-kind="CONSTRAINT" type="button">Constraints</button>
-            </div>
-          </div>
-          <div class="split-grid">
-            <div class="svg-stage">
-              <svg id="scadg-svg" viewBox="0 0 920 460" preserveAspectRatio="xMidYMid meet"></svg>
-            </div>
-            <aside class="inspector-drawer" id="scadg-inspector">
-              <h3>Node Provenance &amp; Proof</h3>
-              <p class="muted">Click any SCADG node to view source spans, units/denominators, and sandbox stdout.</p>
-            </aside>
-          </div>
-        </section>
-
-        <!-- View 3: P2P Comms Stream -->
-        <section id="view-comms" class="view-panel" aria-label="Peer-to-Peer Comms Stream">
-          <div class="panel-header">
-            <div>
-              <h2>Peer-to-Peer Actor Mailbox Stream</h2>
-              <p class="muted">Typed hop-bounded envelopes between Lead, Specialists, and Auditors.</p>
-            </div>
-            <select id="comms-intent-filter" class="select-input">
-              <option value="ALL">All Intents</option>
-              <option value="INVALIDATION">INVALIDATION</option>
-              <option value="FLAG_CONFLICT">FLAG_CONFLICT</option>
-              <option value="REWORK_TICKET">REWORK_TICKET</option>
-              <option value="SHARE_CONSTRAINT">SHARE_CONSTRAINT</option>
-              <option value="SHARE_EVIDENCE">SHARE_EVIDENCE</option>
-              <option value="QUERY_PEER">QUERY_PEER</option>
-              <option value="ANSWER_PEER">ANSWER_PEER</option>
-              <option value="ESCALATE_LEAD">ESCALATE_LEAD</option>
+          <div class="toolbar-row">
+            <label class="search-wrap toolbar-search">
+              <span class="sr-only">Search SCADG nodes</span>
+              <svg class="ic ic-sm search-ic" aria-hidden="true"><use href="#ic-search"/></svg>
+              <input type="search" id="scadg-search" class="field-input" placeholder="Search node ID, text, value, or code…" autocomplete="off" />
+            </label>
+            <select id="scadg-kind-filter" class="field-select" aria-label="Filter by node kind">
+              <option value="all">All Node Kinds</option>
+              <option value="prompt_fact">Prompt Facts (@P)</option>
+              <option value="evidence">Tool Evidence (@E)</option>
+              <option value="figure">Figures (@F)</option>
+              <option value="claim">Claims (@C)</option>
+              <option value="assumption">Assumptions (@A)</option>
+              <option value="decision">Decisions (@D)</option>
+              <option value="constraint">Constraints (@K)</option>
+            </select>
+            <select id="scadg-status-filter" class="field-select" aria-label="Filter by node status">
+              <option value="all">All Statuses</option>
+              <option value="VERIFIED">Verified</option>
+              <option value="PROPOSED">Proposed</option>
+              <option value="DISPUTED">Disputed</option>
+              <option value="REJECTED">Rejected</option>
+              <option value="BACKED_OFF">Backed Off</option>
+              <option value="STALE">Stale</option>
             </select>
           </div>
-          <div id="comms-timeline" class="timeline-list"></div>
+
+          <div id="scadg-active-filters" class="active-filter-row" hidden></div>
+          <div id="scadg-lanes" class="scadg-lanes"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: P2P Comms & Event Log -->
+      <section id="view-comms" class="bay-panel" role="tabpanel" aria-labelledby="tab-comms" hidden>
+        <div class="sheet">
+          <div class="sheet-head">
+            <h2 class="sheet-heading">Peer-to-Peer Mailbox Corridors <span id="comms-disclosure" class="inline-count"></span></h2>
+          </div>
+          <div id="comms-feed" class="comms-feed"></div>
+        </div>
+
+        <div class="sheet">
+          <div class="sheet-head">
+            <h2 class="sheet-heading">Runtime Event Telemetry <span id="events-disclosure" class="inline-count"></span></h2>
+          </div>
+          <div id="events-board" class="events-board"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: Rework & Patch Diffs -->
+      <section id="view-rework" class="bay-panel" role="tabpanel" aria-labelledby="tab-rework" hidden>
+        <section class="bay-section">
+          <header class="bay-section-head">
+            <h2 class="sheet-heading">Stage 3A / 3B Rejection Tickets <span id="tickets-disclosure" class="inline-count"></span></h2>
+          </header>
+          <div id="rework-tickets" class="ticket-list"></div>
         </section>
 
-        <!-- View 4: Verification & Rework Diff Inspector -->
-        <section id="view-rework" class="view-panel" aria-label="Verification and Rework Diff Inspector">
-          <div class="panel-header">
-            <div>
-              <h2>Verification, Rework &amp; Patch Inspector</h2>
-              <p class="muted">Stage 3A deterministic catches, Stage 3B blind tickets, Conformal Back-Off, and staged patches.</p>
-            </div>
-          </div>
-          <div class="two-col-cards">
-            <div class="card">
-              <h3>Rejection Tickets &amp; Audit Events</h3>
-              <div id="tickets-list" class="stack-list"></div>
-            </div>
-            <div class="card">
-              <h3>Workspace Patches &amp; Backups</h3>
-              <div id="patches-list" class="stack-list"></div>
-            </div>
-          </div>
-          <div class="card" style="margin-top: 1rem;">
-            <h3>Final Answer &amp; Event Log</h3>
-            <pre id="final-answer-box" class="code-box">Select a run to view final prose output.</pre>
-          </div>
+        <section class="bay-section">
+          <header class="bay-section-head">
+            <h2 class="sheet-heading">Workspace Patches &amp; Unified Diffs <span id="patches-disclosure" class="inline-count"></span></h2>
+          </header>
+          <div id="patch-diff-list" class="diff-list"></div>
         </section>
+      </section>
 
-        <!-- View 5: Symmetric Blind A/B Scorecard -->
-        <section id="view-compare" class="view-panel" aria-label="Symmetric Blind A/B Scorecard">
-          <div class="panel-header">
-            <div>
-              <h2>Symmetric Blind A/B &amp; David-vs-Goliath Scorecard</h2>
-              <p class="muted">Identical post-hoc prose auditing on both responses with randomized blind presentation.</p>
+      <!-- VIEW 6: Blind A/B Gate -->
+      <section id="view-compare" class="bay-panel" role="tabpanel" aria-labelledby="tab-compare" hidden>
+        <div class="sheet">
+          <div class="sheet-head">
+            <h2 class="sheet-heading">Blind A/B Verification Gate</h2>
+            <div class="sheet-head-meta">
+              <button type="button" id="btn-compare-shuffle" class="btn-inline-action" title="Load a fresh randomized A/B order">
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-shuffle"/></svg>
+                <span>Fresh Random Shuffle</span>
+              </button>
             </div>
           </div>
-          <div class="compare-toolbar">
-            <label>Team Run:
-              <select id="compare-team-select" class="select-input"></select>
+
+          <div id="compare-suggested-pairs" class="suggested-pairs" hidden></div>
+
+          <div class="compare-picker-grid">
+            <label class="field-group">
+              <span class="field-label">Multi-Agent Team Run</span>
+              <select id="compare-team-select" class="field-select"></select>
             </label>
-            <label>Baseline Run:
-              <select id="compare-base-select" class="select-input"></select>
+            <label class="field-group">
+              <span class="field-label">Single-Agent Baseline Run</span>
+              <select id="compare-base-select" class="field-select"></select>
             </label>
-            <button id="compare-run-btn" class="btn btn-primary" type="button">Compare Blind</button>
-            <button id="reveal-toggle-btn" class="btn btn-secondary" type="button">Reveal Identities</button>
-          </div>
-          <div id="compare-metrics-grid" class="compare-grid"></div>
-          <div class="two-col-cards" style="margin-top: 1rem;">
-            <div class="card">
-              <h3 id="label-a-title">Response A (Hidden)</h3>
-              <pre id="response-a-box" class="code-box">Run comparison to inspect Response A.</pre>
-            </div>
-            <div class="card">
-              <h3 id="label-b-title">Response B (Hidden)</h3>
-              <pre id="response-b-box" class="code-box">Run comparison to inspect Response B.</pre>
+            <div class="compare-picker-actions">
+              <button type="button" id="btn-load-compare" class="btn-sign btn-primary">
+                <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-arrow-right"/></svg></span>
+                <span>Load Blind Pair</span>
+              </button>
             </div>
           </div>
-        </section>
-      </main>
-    </div>
+
+          <div id="compare-warning" class="alert-band alert-warn" hidden></div>
+          <div id="compare-prompt-box" class="compare-prompt-box" hidden></div>
+
+          <!-- Blind Ballot Bar (withholds identities & metrics until revealed) -->
+          <div id="compare-ballot-bar" class="ballot-bar" hidden>
+            <div class="ballot-group" role="group" aria-label="Cast blind preference vote">
+              <span class="ballot-prompt">Blind Judgment:</span>
+              <button type="button" class="btn-vote" data-vote="A">Prefer Response A</button>
+              <button type="button" class="btn-vote" data-vote="TIE">Tie</button>
+              <button type="button" class="btn-vote" data-vote="B">Prefer Response B</button>
+            </div>
+            <button
+              type="button"
+              id="btn-reveal-identities"
+              class="btn-sign btn-secondary"
+              aria-label="Reveal or hide Blind A/B identities and scorecard"
+            >
+              <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-eye"/></svg></span>
+              <span id="btn-reveal-label">Reveal Identities &amp; Scorecard</span>
+            </button>
+          </div>
+
+          <div id="compare-scorecard" class="scorecard-wrap" hidden></div>
+          <div id="compare-stage" class="compare-columns"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Right Rail: Sticky Proof Plate Inspector -->
+    <aside id="proof-rail" class="proof-rail" aria-label="Proof plate inspector">
+      <div class="rail-header">
+        <h2 id="inspector-title" class="rail-title">Proof Plate Inspector</h2>
+        <div class="rail-header-actions">
+          <button type="button" id="btn-inspector-close" class="btn-ghost-sm tablet-only" aria-label="Close inspector">
+            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-cross"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="inspector-body" class="inspector-body">
+        <div class="empty-inspector">
+          <p class="empty-lead">Click any inline citation (<code>@F1</code>, <code>@E_sbx</code>), DAG task, SCADG node, or rejection target to inspect its verbatim evidence plate and trace its proof chain.</p>
+        </div>
+      </div>
+    </aside>
   </div>
+
+  <!-- Accessible Modal Dialog: Launch Live Run -->
+  <dialog id="launch-dialog" class="launch-dialog" aria-labelledby="launch-dialog-title">
+    <form id="launch-form" class="launch-form" method="dialog">
+      <header class="dialog-header">
+        <h2 id="launch-dialog-title" class="dialog-title">Launch Verification Run</h2>
+        <button type="button" id="btn-launch-close" class="btn-picto" aria-label="Close launch dialog">
+          <svg class="ic" aria-hidden="true"><use href="#ic-cross"/></svg>
+        </button>
+      </header>
+
+      <div class="dialog-body">
+        <div id="launch-unavailable-note" class="alert-band alert-warn" hidden></div>
+
+        <fieldset class="mode-fieldset">
+          <legend class="field-label">Execution Mode</legend>
+          <div class="mode-radio-grid">
+            <label class="mode-card">
+              <input type="radio" name="mode" value="team" checked />
+              <strong>Multi-Agent Team</strong>
+              <span>Full SCADG + Sandbox + Stage 3A/3B Auditors</span>
+            </label>
+            <label class="mode-card">
+              <input type="radio" name="mode" value="baseline" />
+              <strong>Single-Agent Baseline</strong>
+              <span>Fair same-model ReAct runner for comparison</span>
+            </label>
+            <label class="mode-card">
+              <input type="radio" name="mode" value="ab_pair" />
+              <strong>Head-to-Head A/B Race</strong>
+              <span>Launches Team + Baseline on identical prompt</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <label class="field-group">
+          <span class="field-label">Task Prompt</span>
+          <textarea
+            id="launch-prompt"
+            name="prompt"
+            class="field-textarea"
+            rows="5"
+            required
+            placeholder="Describe the analytical, mathematical, code, or policy verification task…"
+          ></textarea>
+        </label>
+
+        <div class="form-grid-3">
+          <label class="field-group">
+            <span class="field-label">Provider</span>
+            <select id="launch-provider" name="provider" class="field-select">
+              <option value="gemini">gemini</option>
+              <option value="openai">openai</option>
+              <option value="anthropic">anthropic</option>
+              <option value="openrouter">openrouter</option>
+              <option value="ollama">ollama</option>
+              <option value="vllm">vllm</option>
+              <option value="sglang">sglang</option>
+            </select>
+          </label>
+          <label class="field-group">
+            <span class="field-label">Model</span>
+            <input type="text" id="launch-model" name="model" class="field-input" placeholder="Provider default" />
+          </label>
+          <label class="field-group">
+            <span class="field-label">Profile</span>
+            <select id="launch-profile" name="profile" class="field-select">
+              <option value="low_mem">low_mem</option>
+              <option value="slm">slm</option>
+              <option value="standard">standard</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field-group">
+          <span class="field-label">Workspace Directory (Optional, bounded by server jail)</span>
+          <input type="text" id="launch-workspace" name="workspace_path" class="field-input" placeholder="Leave blank for pure prompt/sandbox task" />
+        </label>
+
+        <div class="checkbox-row">
+          <label class="checkbox-item">
+            <input type="checkbox" id="launch-apply-patches" name="apply_patches" checked />
+            <span>Apply verified staged workspace patches</span>
+          </label>
+          <label class="checkbox-item">
+            <input type="checkbox" id="launch-web-search" name="enable_web_search" />
+            <span>Enable opt-in web search (offline by default)</span>
+          </label>
+        </div>
+
+        <div id="launch-error" class="alert-band alert-error" role="alert" hidden></div>
+      </div>
+
+      <footer class="dialog-footer">
+        <button type="button" id="btn-launch-cancel-dialog" class="btn-sign btn-secondary">Cancel</button>
+        <button type="submit" id="btn-launch-submit" class="btn-sign btn-primary">
+          <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-arrow-right"/></svg></span>
+          <span>Dispatch Run</span>
+        </button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Toast notifications -->
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
   <script type="module" src="/static/app.js"></script>
 </body>
 </html>

@@ -68,7 +68,9 @@ class Synthesizer:
             "and ONLY URLs listed in ALLOWED_URLS.\n"
             "3. State explicit assumptions with sensitivity thresholds, preserve CONDITIONAL_ON branches, "
             "and preserve KNOWLEDGE_GAP items transparently without guessing.\n"
-            "4. Never mention internal agents, specialists, tasks, or verification stages.\n\n"
+            "4. Never mention internal agents, specialists, tasks, or verification stages.\n"
+            "5. Present verified figures and calculations concisely in prose or Markdown tables; "
+            "do NOT embed raw Python/subprocess scripts or code execution snippets unless asked for code.\n\n"
             f"{outline}"
         )
         t_mode = "off" if self._budget.is_degraded_mode() else "low"
@@ -121,7 +123,11 @@ class Synthesizer:
             }
             if bad_tokens:
                 for tok in sorted(bad_tokens, key=len, reverse=True):
-                    answer = answer.replace(tok, "[removed]")
+                    answer = re.sub(
+                        rf"(?<![A-Za-z0-9_.]){re.escape(tok)}(?![A-Za-z0-9_.])",
+                        "[removed]",
+                        answer,
+                    )
             else:
                 answer = strip_unbacked_tokens(answer, self._matcher)
             tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)

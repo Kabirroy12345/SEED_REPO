@@ -10,7 +10,9 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,14 +21,16 @@ import uvicorn.config
 
 from chain_of_command import __version__
 from chain_of_command.agents.baseline import SingleAgentBaseline
-from chain_of_command.config import resolve_config
+from chain_of_command.config import RuntimeConfig, resolve_config
 from chain_of_command.eval.metrics import SymmetricComparator
+from chain_of_command.graph.models import RunState, RunStatus
 from chain_of_command.graph.store import RunStore
 from chain_of_command.mcp_server.server import (
     create_mcp_server,
     create_streamable_http_app,
     resolve_default_orchestrator,
 )
+from chain_of_command.observatory._shared import ensure_run_persisted
 from chain_of_command.observatory.app import create_observatory_app
 
 
@@ -108,10 +112,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--json", action="store_true", help="Emit structured JSON output")
     _add_runtime_flags(p_run)
 
-    p_ui = sub.add_parser("ui", help="Start standalone read-only Observatory web UI")
+    p_ui = sub.add_parser("ui", help="Start Observatory web UI")
     p_ui.add_argument("--host", default="127.0.0.1", help="UI bind host")
     p_ui.add_argument("--port", type=int, default=8765, help="UI listen port")
-    p_ui.add_argument("--data-dir", default=None, help="Persistent .coc data directory")
+    _add_runtime_flags(p_ui)
 
     p_eval = sub.add_parser("eval", help="Run fault-injection and 5-world benchmark suites")
     p_eval.add_argument(
@@ -144,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_cli_config(args: argparse.Namespace) -> Any:
+def _resolve_cli_config(args: argparse.Namespace) -> RuntimeConfig:
     tool_args: dict[str, Any] = {
         "provider": getattr(args, "provider", None),
         "model": getattr(args, "model", None),
@@ -157,15 +161,335 @@ def _resolve_cli_config(args: argparse.Namespace) -> Any:
     return resolve_config(tool_args=tool_args)
 
 
+class _ObservatoryRunController:
+    """Dependency-injected live launch & cancel controller wired by `cli.py` into Observatory."""
+
+    def __init__(self, base_config: RuntimeConfig, store: RunStore) -> None:
+        self._base_config = base_config
+        self._store = store
+        self._tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def runtime_defaults(self) -> dict[str, Any]:
+        return {
+            "provider": self._base_config.endpoint.provider,
+            "model": self._base_config.endpoint.model,
+            "profile": self._base_config.profile.name,
+            "enable_web_search": self._base_config.enable_web_search,
+            "workspace_root": (
+                str(self._base_config.workspace_root)
+                if self._base_config.workspace_root is not None
+                else ""
+            ),
+        }
+
+    def _validate_workspace_path(
+        self,
+        workspace_path: str | None,
+        resolved_cfg: RuntimeConfig,
+    ) -> Path | None:
+        server_root = self._base_config.workspace_root or resolved_cfg.workspace_root
+        if not workspace_path:
+            return server_root
+        candidate = Path(workspace_path)
+        resolved_ws = candidate.resolve()
+        if server_root is not None:
+            resolved_server = server_root.resolve()
+            if not resolved_ws.is_relative_to(resolved_server):
+                raise PermissionError(
+                    f"workspace_path '{workspace_path}' escapes server workspace_root '{resolved_server}'."
+                )
+        return candidate
+
+    def _resolve_launch_config(self, payload: dict[str, Any]) -> RuntimeConfig:
+        provider = str(payload.get("provider") or "").strip() or self._base_config.endpoint.provider
+        model_raw = str(payload.get("model") or "").strip()
+        same_provider = provider == self._base_config.endpoint.provider
+        tool_args: dict[str, Any] = {
+            "provider": provider,
+            "model": model_raw or (self._base_config.endpoint.model if same_provider else None),
+            "base_url": (
+                str(payload.get("base_url")).strip()
+                if payload.get("base_url")
+                else (self._base_config.endpoint.base_url if same_provider else None)
+            ),
+            "profile": str(payload.get("profile") or "").strip() or self._base_config.profile.name,
+            "enable_web_search": bool(payload.get("enable_web_search", False)),
+            "workspace_root": (
+                str(self._base_config.workspace_root)
+                if self._base_config.workspace_root is not None
+                else None
+            ),
+            "data_dir": str(self._base_config.data_dir),
+        }
+        api_key = str(payload.get("api_key") or "").strip()
+        if api_key:
+            tool_args["api_key"] = api_key
+        elif same_provider and self._base_config.endpoint.api_key:
+            tool_args["api_key"] = self._base_config.endpoint.api_key
+        return resolve_config(tool_args=tool_args)
+
+    def _queue_run_row(
+        self,
+        run_id: str,
+        run_type: str,
+        prompt: str,
+        cfg: RuntimeConfig,
+    ) -> None:
+        status = RunStatus(
+            run_id=run_id,
+            run_type="baseline" if run_type == "baseline" else "team",
+            state=RunState.PENDING,
+            profile=cfg.profile.name,
+            model=cfg.endpoint.model,
+            progress=0.0,
+            phase="queued",
+            started_at=datetime.now(UTC),
+        )
+        self._store.create_run(status, prompt)
+        self._store.append_event(
+            run_id,
+            "run_queued",
+            {
+                "run_type": status.run_type,
+                "model": cfg.endpoint.model,
+                "profile": cfg.profile.name,
+            },
+        )
+
+    def _spawn_team(
+        self,
+        run_id: str,
+        prompt: str,
+        cfg: RuntimeConfig,
+        ws_path: Path | None,
+        apply_patches: bool,
+    ) -> None:
+        async def _runner() -> None:
+            try:
+                orchestrator = resolve_default_orchestrator(cfg, self._store)
+                result = await orchestrator.run(
+                    prompt,
+                    run_id=run_id,
+                    workspace_path=ws_path,
+                    apply_patches=apply_patches,
+                    blind_output=True,
+                )
+                ensure_run_persisted(
+                    self._store,
+                    result.run_id,
+                    result.status,
+                    prompt,
+                    result.final_answer,
+                    run_type="team",
+                    applied_patches=result.applied_patches,
+                    snapshot=result.snapshot,
+                    extra_payload={"degraded_mode": result.degraded_mode},
+                )
+            except asyncio.CancelledError:
+                cur = self._store.get_run_status(run_id)
+                if cur is not None and cur.state != RunState.CANCELLED:
+                    self._store.update_run_status(
+                        cur.model_copy(
+                            update={
+                                "state": RunState.CANCELLED,
+                                "phase": "cancelled",
+                                "finished_at": datetime.now(UTC),
+                                "error": "Cancelled from Observatory UI",
+                            }
+                        )
+                    )
+                    self._store.append_event(run_id, "run_cancelled", {"run_type": "team"})
+                raise
+            except Exception as exc:
+                cur = self._store.get_run_status(run_id)
+                if cur is not None and cur.state not in {
+                    RunState.FAILED,
+                    RunState.CANCELLED,
+                    RunState.COMPLETED,
+                }:
+                    self._store.update_run_status(
+                        cur.model_copy(
+                            update={
+                                "state": RunState.FAILED,
+                                "phase": "failed",
+                                "finished_at": datetime.now(UTC),
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
+                        )
+                    )
+                    self._store.append_event(
+                        run_id,
+                        "run_failed",
+                        {"run_type": "team", "error": f"{type(exc).__name__}: {exc}"},
+                    )
+            finally:
+                self._tasks.pop(run_id, None)
+
+        task = asyncio.create_task(_runner(), name=f"coc-ui-team-{run_id}")
+        self._tasks[run_id] = task
+
+    def _spawn_baseline(
+        self,
+        run_id: str,
+        prompt: str,
+        cfg: RuntimeConfig,
+        ws_path: Path | None,
+        apply_patches: bool,
+    ) -> None:
+        async def _runner() -> None:
+            try:
+                runner = SingleAgentBaseline(cfg, self._store)
+                await runner.run(
+                    prompt,
+                    run_id=run_id,
+                    workspace_path=ws_path,
+                    apply_patches=apply_patches,
+                )
+            except asyncio.CancelledError:
+                cur = self._store.get_run_status(run_id)
+                if cur is not None and cur.state != RunState.CANCELLED:
+                    self._store.update_run_status(
+                        cur.model_copy(
+                            update={
+                                "state": RunState.CANCELLED,
+                                "phase": "cancelled",
+                                "finished_at": datetime.now(UTC),
+                                "error": "Cancelled from Observatory UI",
+                            }
+                        )
+                    )
+                    self._store.append_event(run_id, "run_cancelled", {"run_type": "baseline"})
+                raise
+            except Exception as exc:
+                cur = self._store.get_run_status(run_id)
+                if cur is not None and cur.state not in {
+                    RunState.FAILED,
+                    RunState.CANCELLED,
+                    RunState.COMPLETED,
+                }:
+                    self._store.update_run_status(
+                        cur.model_copy(
+                            update={
+                                "state": RunState.FAILED,
+                                "phase": "failed",
+                                "finished_at": datetime.now(UTC),
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
+                        )
+                    )
+                    self._store.append_event(
+                        run_id,
+                        "run_failed",
+                        {"run_type": "baseline", "error": f"{type(exc).__name__}: {exc}"},
+                    )
+            finally:
+                self._tasks.pop(run_id, None)
+
+        task = asyncio.create_task(_runner(), name=f"coc-ui-base-{run_id}")
+        self._tasks[run_id] = task
+
+    async def launch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        prompt = str(payload["prompt"]).strip()
+        mode = str(payload.get("mode") or "team").strip().lower()
+        apply_patches = bool(payload.get("apply_patches", True))
+        raw_ws = str(payload.get("workspace_path") or "").strip() or None
+
+        cfg = self._resolve_launch_config(payload)
+        ws_path = self._validate_workspace_path(raw_ws, cfg)
+
+        launched_ids: list[str] = []
+        team_id: str | None = None
+        baseline_id: str | None = None
+
+        if mode in {"team", "ab_pair"}:
+            team_id = f"run_{uuid.uuid4().hex[:12]}"
+            self._queue_run_row(team_id, "team", prompt, cfg)
+            self._spawn_team(team_id, prompt, cfg, ws_path, apply_patches)
+            launched_ids.append(team_id)
+
+        if mode in {"baseline", "ab_pair"}:
+            baseline_id = f"base_{uuid.uuid4().hex[:12]}"
+            self._queue_run_row(baseline_id, "baseline", prompt, cfg)
+            self._spawn_baseline(baseline_id, prompt, cfg, ws_path, apply_patches)
+            launched_ids.append(baseline_id)
+
+        return {
+            "mode": mode,
+            "run_ids": launched_ids,
+            "primary_run_id": launched_ids[0],
+            "team_run_id": team_id,
+            "baseline_run_id": baseline_id,
+            "provider": cfg.endpoint.provider,
+            "model": cfg.endpoint.model,
+            "profile": cfg.profile.name,
+        }
+
+    async def cancel(self, run_id: str) -> dict[str, Any]:
+        status = self._store.get_run_status(run_id)
+        if status is None:
+            raise KeyError(f"Run '{run_id}' not found.")
+
+        task = self._tasks.get(run_id)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+            except (asyncio.CancelledError, TimeoutError, Exception):
+                pass
+            updated = self._store.get_run_status(run_id)
+            return {
+                "run_id": run_id,
+                "cancelled": True,
+                "state": updated.state.value if updated else RunState.CANCELLED.value,
+            }
+
+        if status.state in {
+            RunState.PENDING,
+            RunState.PLANNING,
+            RunState.RUNNING,
+            RunState.AUDITING,
+            RunState.SYNTHESIZING,
+        }:
+            updated_status = status.model_copy(
+                update={
+                    "state": RunState.CANCELLED,
+                    "phase": "cancelled",
+                    "finished_at": datetime.now(UTC),
+                    "error": "Marked cancelled from Observatory UI",
+                }
+            )
+            self._store.update_run_status(updated_status)
+            self._store.append_event(run_id, "run_cancelled", {"run_type": status.run_type})
+            return {"run_id": run_id, "cancelled": True, "state": RunState.CANCELLED.value}
+
+        return {"run_id": run_id, "cancelled": False, "state": status.state.value}
+
+    async def shutdown(self) -> None:
+        pending = list(self._tasks.values())
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._tasks.clear()
+
+
 async def _serve_async(args: argparse.Namespace) -> int:
     cfg = _resolve_cli_config(args)
     store = RunStore(cfg.data_dir / "coc.db")
+    controller = _ObservatoryRunController(cfg, store)
     try:
         mcp, _state = create_mcp_server(cfg, store)
         tasks: list[asyncio.Task[Any]] = []
 
         if args.ui_port is not None:
-            obs_app = create_observatory_app(store, comparator=SymmetricComparator())
+            obs_app = create_observatory_app(
+                store,
+                comparator=SymmetricComparator(),
+                run_launcher=controller.launch,
+                run_canceller=controller.cancel,
+                runtime_defaults=controller.runtime_defaults(),
+            )
             # In stdio mode, stdout carries MCP JSON-RPC frames — silence uvicorn stdout noise.
             is_stdio = args.transport == "stdio"
             ui_config = uvicorn.Config(
@@ -210,6 +534,7 @@ async def _serve_async(args: argparse.Namespace) -> int:
                 raise exc
         return 0
     finally:
+        await controller.shutdown()
         store.close()
 
 
@@ -247,14 +572,22 @@ async def _run_async(args: argparse.Namespace) -> int:
 
 
 async def _ui_async(args: argparse.Namespace) -> int:
-    cfg = resolve_config(tool_args={"data_dir": args.data_dir})
+    cfg = _resolve_cli_config(args)
     store = RunStore(cfg.data_dir / "coc.db")
+    controller = _ObservatoryRunController(cfg, store)
     try:
-        app = create_observatory_app(store, comparator=SymmetricComparator())
+        app = create_observatory_app(
+            store,
+            comparator=SymmetricComparator(),
+            run_launcher=controller.launch,
+            run_canceller=controller.cancel,
+            runtime_defaults=controller.runtime_defaults(),
+        )
         server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port))
         await server.serve()
         return 0
     finally:
+        await controller.shutdown()
         store.close()
 
 
