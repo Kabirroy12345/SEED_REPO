@@ -887,3 +887,70 @@ def test_parser_linear_on_unclosed_braces_and_retry_after_window() -> None:
 
     assert _parse_retry_after("18") == 18.0
     assert _parse_retry_after("120") == 30.0
+
+
+async def test_nvidia_nim_thinking_off_and_length_truncated_json_repair() -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning_content": "Long chain of thought that hit length cap.",
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 2560},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"decomposable": true, "tasks": [{"task_id": "T1"}]}',
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 140, "completion_tokens": 40},
+            },
+        )
+
+    async with LLMClient(
+        ModelEndpointConfig(
+            provider="openai",
+            model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+            api_key="nvapi-test",
+            base_url="https://integrate.api.nvidia.com/v1",
+        ),
+        transport=_mock_transport(handler),
+        retry_delay=0.0,
+    ) as client:
+        resp, parsed = await client.complete_json_with_repair(
+            [{"role": "user", "content": "Plan tasks"}],
+            max_tokens=2560,
+            thinking_mode="low",
+        )
+
+    assert len(seen_payloads) == 2
+    assert "chat_template_kwargs" not in seen_payloads[0]
+    assert seen_payloads[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert seen_payloads[1]["max_tokens"] == 3072
+    assert seen_payloads[1]["response_format"] == {"type": "json_object"}
+    assert parsed.payload == {"decomposable": True, "tasks": [{"task_id": "T1"}]}
+    assert parsed.thinking is not None and "length cap" in parsed.thinking
+    assert resp.output_tokens == 2600

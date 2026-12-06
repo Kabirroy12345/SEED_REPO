@@ -170,10 +170,15 @@ class LLMClient:
                 ),
             },
         ]
+        repair_max_tokens = (
+            min(max(max_tokens, 3072), 4096)
+            if not resp.text.strip() and resp.finish_reason == "length"
+            else min(512, max_tokens)
+        )
         repair_resp = await self._complete_raw(
             repair_messages,
             temperature=0.0,
-            max_tokens=min(512, max_tokens),
+            max_tokens=repair_max_tokens,
             expect_logprobs=False,
             thinking_mode="off",
             thinking_budget=None,
@@ -326,7 +331,10 @@ class LLMClient:
             payload["logprobs"] = True
             payload["top_logprobs"] = 5
 
-        if self.endpoint.provider in {"vllm", "sglang"} and thinking_mode == "off":
+        if thinking_mode == "off" and (
+            self.endpoint.provider in {"vllm", "sglang"}
+            or "integrate.api.nvidia.com" in base.lower()
+        ):
             payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         if json_mode:
