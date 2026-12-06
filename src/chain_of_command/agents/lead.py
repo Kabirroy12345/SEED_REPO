@@ -44,11 +44,7 @@ def _valid_python_expr(expr: str) -> bool:
         ast.parse(cleaned, mode="eval")
         return True
     except SyntaxError:
-        try:
-            ast.parse(cleaned, mode="exec")
-            return True
-        except SyntaxError:
-            return False
+        return False
 
 
 def _break_cycles(tasks: list[TaskNode]) -> list[TaskNode]:
@@ -146,6 +142,13 @@ def _coerce_plan(
             if not isinstance(item, dict):
                 continue
             expr = str(item.get("expression_py") or "").strip()
+            if expr.startswith("assert "):
+                candidate = expr[len("assert ") :].strip()
+                try:
+                    if not isinstance(ast.parse(candidate, mode="eval").body, ast.Tuple):
+                        expr = candidate
+                except SyntaxError:
+                    pass
             desc = str(item.get("description") or "").strip()
             if not desc or not _valid_python_expr(expr):
                 continue
@@ -302,11 +305,14 @@ class LeadArchitect:
             "Rules:\n"
             "1. Extract atomic factual requirements from USER_PROMPT into `prompt_facts` (P1..Pn).\n"
             "2. Lock hard numerical/policy bounds into `global_invariants` and optional valid Python "
-            "`constraints` expressions.\n"
+            "`constraints` expressions (for percentage figures like 99.95%, divide by 100.0 in `expression_py`, "
+            "and only reference unambiguous metric names in `bound_keys`).\n"
             "3. Decomposability Gate: set `decomposable=false` with 1 unified task if reasoning is "
             "tightly sequential; set `decomposable=true` with 2..8 disjoint DAG `tasks` ONLY when "
-            "independent facets or non-overlapping workspace files benefit from parallelism.\n"
-            f"4. Each task chooses `meta_skill` from: {skill_list}. Keep `owner_globs` disjoint.\n"
+            "independent facets or non-overlapping workspace files benefit from parallelism. "
+            "Independent parallel workstreams MUST set `depends_on: []` (only add dependencies for real dataflow).\n"
+            f"4. Each task chooses `meta_skill` from: {skill_list}. Keep `owner_globs` disjoint "
+            "(use `owner_globs: []` for non-file tasks).\n"
             "Return ONLY a valid JSON object matching:\n"
             '{"decomposable": bool, "rationale": str, '
             '"prompt_facts": [{"id": "P1", "quote": str, "key": str, "value": str}], '

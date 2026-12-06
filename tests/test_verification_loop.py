@@ -754,3 +754,90 @@ async def test_audit_hardening_evse_negation_z3_verdicts_loop_stale_reset_and_ba
         a.assumed_value_or_range == "unspecified" for a in scadg.get_snapshot().assumptions
     )
     assert any(c.id == "C_t1_gap" for c in scadg.get_snapshot().claims)
+
+
+@pytest.mark.asyncio
+async def test_auditors_markdown_evse_unsat_lines_and_loop_control_hardening() -> None:
+    from chain_of_command.agents.auditors import _stdout_proves_unsat
+
+    # Markdown/quoted EVSE verdict tokens parse cleanly
+    assert BlindAuditors._is_affirmative_sample("**TRUE**: No single point of failure.") is True
+    assert BlindAuditors._is_affirmative_sample("`YES` - verified principle.") is True
+    assert BlindAuditors._is_affirmative_sample('("TRUE") confirmed.') is True
+    assert BlindAuditors._is_affirmative_sample("[FALSE]: True only in ideal networks.") is False
+
+    # Standalone \bunsat\b on any non-negated line matches; trailing negations excluded
+    assert _stdout_proves_unsat("Result: unsat") is True
+    assert _stdout_proves_unsat("step 1: sat\nstep 2 -> unsat") is True
+    for benign in (
+        "contradiction: none",
+        "contradiction = False",
+        "contradiction: no",
+        "contradiction: 0",
+        "contradiction: absent",
+        "unsat: false",
+    ):
+        assert _stdout_proves_unsat(benign) is False
+
+    # Dead best_snapshot removed; domain "flow" tickets kept while "prose flow" nitpicks dropped
+    budget = BudgetGovernor(get_profile_settings("low_mem"))
+    lc = LoopController(r_max=1, c_max=1, budget=budget)
+    assert not hasattr(lc, "get_best_snapshot")
+
+    domain_flow = RejectionTicket(
+        ticket_id="tf_dom",
+        target_node_id="C1",
+        defect_class=DefectClass.UNSUPPORTED_CLAIM,
+        auditor_name="source_numeric_auditor",
+        concrete_evidence="Cash flow projection assumes unstated revenue growth.",
+        required_fix="Ground cash flow premise in evidence.",
+    )
+    prose_flow = RejectionTicket(
+        ticket_id="tf_prose",
+        target_node_id="C1",
+        defect_class=DefectClass.UNSUPPORTED_CLAIM,
+        auditor_name="epistemic_falsifier",
+        concrete_evidence="The prose flow feels slightly clunky here.",
+        required_fix="Improve writing flow.",
+    )
+    assert lc.validate_rejection_contract(domain_flow) is True
+    assert lc.validate_rejection_contract(prose_flow) is False
+
+    # py_check runs against _TransientSCADG so failed backoff does not pollute real scadg
+    scadg_fail = FakeSCADG("run_transient_py")
+    llm_bad_py = FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "actions": [
+                        {
+                            "node_id": "C1",
+                            "strategy": "PROMOTE_ASSUMPTION_WITH_THRESHOLD",
+                            "revised_text": "See https://forged.example.invalid/spec for assumption.",
+                            "parameter_name": "p",
+                            "assumed_value_or_range": "10-20",
+                            "sensitivity_threshold": "15",
+                            "python_check": "print('threshold > 15')",
+                        }
+                    ]
+                }
+            )
+        ]
+    )
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    await lc.apply_conformal_backoff(
+        scadg_fail, llm_bad_py, DeterministicGate(FakeSandbox()), sbx, [domain_flow]
+    )
+    assert scadg_fail.get_snapshot().evidence == []
+    assert any(c.id == "C1_gap" for c in scadg_fail.get_snapshot().claims)
+
+    # Exhausted budget skips LLM micro-call in apply_conformal_backoff
+    while not budget.exhausted():
+        budget.record_call(10, 10)
+    scadg_ex = FakeSCADG("run_exhausted_backoff")
+    llm_never = FakeLLMClient([json.dumps({"actions": []})])
+    await lc.apply_conformal_backoff(
+        scadg_ex, llm_never, DeterministicGate(FakeSandbox()), FakeSandbox(), [domain_flow]
+    )
+    assert llm_never.calls == []
+    assert any(c.id == "C1_gap" for c in scadg_ex.get_snapshot().claims)

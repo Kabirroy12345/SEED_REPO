@@ -413,6 +413,7 @@ def test_compile_synthesis_outline_approved_only_and_owner_free() -> None:
     assert "conditional_on" in outline.lower() or "CONDITIONAL_ON" in outline
     assert "https://example.org/spec" in outline
     assert "https://docs.example.org/ref" in outline
+    assert "@E_web" in outline and "Verified ref" in outline
 
 
 def test_audit3_oversized_section_item_does_not_drop_subsequent_sections() -> None:
@@ -456,3 +457,41 @@ def test_audit3_oversized_section_item_does_not_drop_subsequent_sections() -> No
     assert projector.estimate_tokens(brief) <= 700
     assert "C_kept" in brief
     assert "E1" in brief
+
+
+def test_compile_worker_brief_caps_long_objective_preserving_meta_skill_tickets_and_constraints() -> (
+    None
+):
+    projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
+    snapshot = GraphSnapshot(
+        run_id="run_long_obj",
+        constraints=[
+            ConstraintNode(id="K1", description="Budget <= $1M", expression_py="cost <= 1000000")
+        ],
+        rejections=[
+            RejectionTicket(
+                ticket_id="tk_long",
+                target_node_id="T_long",
+                defect_class=DefectClass.UNSOURCED_FIGURE,
+                auditor_name="det_gate",
+                concrete_evidence="Missing sandbox source.",
+                required_fix="MUST_SURVIVE_LONG_OBJECTIVE",
+            )
+        ],
+    )
+    task = TaskNode(
+        task_id="T_long",
+        title="Full Prompt Fallback",
+        objective="Detailed requirement block. " * 160,
+        meta_skill="quantitative_modeler",
+        assigned_agent="spec_1",
+    )
+    low_budget = get_profile_settings("low_mem").suffix_budget_tokens
+    brief = projector.compile_worker_brief(snapshot, task, suffix_budget_tokens=low_budget)
+    assert projector.estimate_tokens(brief) <= low_budget
+    assert "(see USER_PROMPT)" in brief
+    assert f"Meta-Skill ({task.meta_skill}):" in brief
+    assert "REWORK_TICKETS:" in brief
+    assert "MUST_SURVIVE_LONG_OBJECTIVE" in brief
+    assert "ACTIVE_CONSTRAINTS:" in brief
+    assert "@K1:" in brief

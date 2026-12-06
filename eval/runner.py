@@ -188,8 +188,6 @@ async def run_5_world_eval(
     try:
         with tempfile.TemporaryDirectory(prefix="coc_eval_") as tmp_str:
             tmp_root = Path(tmp_str)
-            run_t_cfg = t_cfg.model_copy(update={"workspace_root": tmp_root})
-            run_b_cfg = b_cfg.model_copy(update={"workspace_root": tmp_root})
             for idx, world in enumerate(worlds):
                 team_ws = clone_world_fixture(
                     world.fixture_dir,
@@ -201,6 +199,8 @@ async def run_5_world_eval(
                     tmp_root / f"base_{idx}",
                     fixtures_root=fixtures_root,
                 )
+                run_t_cfg = t_cfg.model_copy(update={"workspace_root": team_ws})
+                run_b_cfg = b_cfg.model_copy(update={"workspace_root": base_ws})
 
                 team_run_id = f"eval_team_{world.world_id}_{uuid.uuid4().hex[:6]}"
                 base_run_id = f"eval_base_{world.world_id}_{uuid.uuid4().hex[:6]}"

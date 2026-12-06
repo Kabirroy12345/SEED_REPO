@@ -69,10 +69,8 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
   --yellow: #ffcc00;
-  --yellow-soft: #fff7cc;
   --yellow-deep: #e6b800;
   --sign-black: #0b0b0b;
-  --panel-frame: #161614;
 
   --band-bg: #ffcc00;
   --band-ink: #0b0b0b;
@@ -124,7 +122,6 @@
   --radius-md: 6px;
   --ease-flap: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   --header-h: 78px;
   --subnav-h: 48px;
@@ -347,10 +344,6 @@ a {
 :root[data-theme="dark"] .picto-tile {
   background: var(--yellow);
   color: var(--sign-black);
-}
-.picto-sm {
-  width: 32px;
-  height: 32px;
 }
 
 .gate-code {
@@ -621,6 +614,7 @@ a {
   color: var(--ink);
   font-size: 12.5px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 140ms var(--ease-out), transform 100ms var(--ease-out);
 }
@@ -631,6 +625,11 @@ a {
 }
 .btn-inline-action:active:not(:disabled) {
   transform: scale(0.97);
+}
+.btn-inline-danger.confirming {
+  background: var(--sig-fault);
+  border-color: var(--sig-fault);
+  color: #ffffff;
 }
 
 .btn-nav-rail {
@@ -957,13 +956,21 @@ a {
   flex: 1 1 auto;
 }
 
+.run-list-item {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid var(--rule-subtle);
+}
+
 .run-row-btn {
   width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   text-align: left;
   border: 0;
-  border-bottom: 1px solid var(--rule-subtle);
   background: var(--surface);
-  padding: 12px 14px;
+  padding: 12px 36px 12px 14px;
   display: grid;
   grid-template-columns: 50px minmax(0, 1fr);
   gap: 11px;
@@ -981,6 +988,49 @@ a {
 }
 :root[data-theme="dark"] .run-row-btn.active {
   outline-color: var(--yellow);
+}
+
+.btn-run-delete {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity 140ms var(--ease-out), background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 100ms var(--ease-out);
+}
+.run-list-item:hover .btn-run-delete,
+.btn-run-delete:focus-visible,
+.btn-run-delete.confirming {
+  opacity: 1;
+}
+@media (hover: hover) and (pointer: fine) {
+  .btn-run-delete:hover {
+    background: var(--sig-fault-bg);
+    border-color: var(--sig-fault);
+    color: var(--sig-fault);
+  }
+}
+.btn-run-delete:active {
+  transform: scale(0.95);
+}
+.btn-run-delete.confirming {
+  background: var(--sig-fault);
+  border-color: var(--sig-fault);
+  color: #ffffff;
 }
 
 .run-gate-tile {
@@ -1229,10 +1279,6 @@ a {
   flex-shrink: 0;
 }
 
-.btn-inline-action {
-  white-space: nowrap;
-}
-
 .prompt-body {
   padding: 16px 22px;
   font-size: 15px;
@@ -1307,11 +1353,6 @@ a {
   border-color: var(--sig-warn);
   background: var(--sig-warn-bg);
   color: var(--sig-warn);
-}
-.alert-live {
-  border-color: var(--sig-live);
-  background: var(--sig-live-bg);
-  color: var(--sig-live);
 }
 
 /* ---------- Split-Flap Live Board (Active Running View) ---------- */
@@ -1622,7 +1663,9 @@ a {
 .dag-svg {
   display: block;
   width: 100%;
+  max-height: 480px;
   height: auto;
+  margin: 0 auto;
 }
 .dag-node-group {
   cursor: pointer;
@@ -1634,33 +1677,6 @@ a {
 .dag-node-group.selected .dag-node-box {
   stroke: var(--yellow);
   stroke-width: 3.5;
-}
-
-.dag-task-list {
-  margin-top: 16px;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 12px;
-}
-.task-tile {
-  text-align: left;
-  border: 1.5px solid var(--rule-strong);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  padding: 13px 15px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  cursor: pointer;
-}
-.task-tile:hover {
-  background: var(--active-tint);
-}
-.task-tile-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
 }
 
 /* ---------- Badges (Restrained, High-Contrast) ---------- */
@@ -1791,6 +1807,14 @@ a {
   background: var(--active-tint);
   outline: 3px solid var(--yellow);
   border-color: var(--sign-black);
+}
+.scadg-node-btn.is-trace-pulse {
+  animation: trace-pulse 1100ms ease-out;
+}
+@keyframes trace-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(242, 198, 25, 0.85); }
+  70% { box-shadow: 0 0 0 10px rgba(242, 198, 25, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(242, 198, 25, 0); }
 }
 .scadg-node-btn.is-traced-link {
   border-color: var(--sign-black);
@@ -2263,6 +2287,9 @@ a {
   border: 1px solid var(--rule);
   border-radius: var(--radius-sm);
 }
+.plate-kv-wide {
+  grid-column: 1 / -1;
+}
 .plate-kv-label {
   display: block;
   font-family: var(--font-mono);
@@ -2277,7 +2304,7 @@ a {
   font-size: 14px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  word-break: break-word;
+  overflow-wrap: break-word;
 }
 
 .plate-code {
@@ -2413,11 +2440,6 @@ a {
   background: var(--band-bg);
   color: var(--band-ink);
   border-bottom: 2px solid var(--rule-strong);
-}
-.dialog-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
 }
 .dialog-title {
   margin: 0;

@@ -271,3 +271,43 @@ async def test_eval_real_baseline_succeeds_when_team_config_has_workspace_root(
         assert summary.results[0].baseline_metrics.gap_markers >= 1
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_eval_runner_sets_per_world_workspace_root_none_for_fixtureless_worlds(
+    tmp_path: Path,
+) -> None:
+    cfg = resolve_config(
+        env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"},
+        tool_args={"workspace_root": str(tmp_path)},
+    )
+    store = RunStore(tmp_path / "per_world_ws.db")
+    recorded_roots: list[tuple[str, Path | None]] = []
+
+    def _team_factory(c: RuntimeConfig, s: Any) -> _MutatingTeamStub:
+        recorded_roots.append(("team", c.workspace_root))
+        return _MutatingTeamStub(c, s)
+
+    def _base_factory(c: RuntimeConfig, s: Any) -> _MutatingBaselineStub:
+        recorded_roots.append(("base", c.workspace_root))
+        return _MutatingBaselineStub(c, s)
+
+    try:
+        summary = await run_5_world_eval(
+            store,
+            team_config=cfg,
+            orchestrator_factory=_team_factory,  # type: ignore[arg-type] # reason: stub satisfies OrchestratorProtocol
+            baseline_factory=_base_factory,  # type: ignore[arg-type] # reason: stub satisfies BaselineRunnerProtocol
+            world_ids=["world1_clinical", "world3_outage"],
+        )
+        assert summary.worlds_count == 2
+        # world1_clinical has no fixture -> both team & baseline receive workspace_root=None
+        assert recorded_roots[0] == ("team", None)
+        assert recorded_roots[1] == ("base", None)
+        # world3_outage has fixture -> team & baseline receive distinct cloned workspace_roots
+        team_w3 = recorded_roots[2][1]
+        base_w3 = recorded_roots[3][1]
+        assert team_w3 is not None and base_w3 is not None
+        assert team_w3 != base_w3
+    finally:
+        store.close()

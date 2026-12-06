@@ -360,6 +360,10 @@ class SCADGEngine:
                     target_status is not None
                     and hasattr(node, "status")
                     and node.status != target_status
+                    and not (
+                        target_status == NodeStatus.VERIFIED
+                        and node.status in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
+                    )
                 ):
                     node.status = target_status
                     changed_any = True
@@ -367,6 +371,7 @@ class SCADGEngine:
                     nid in pv_ids
                     and isinstance(node, ClaimNode)
                     and node.epistemic_tier == EpistemicTier.PARAMETRIC_PROPOSED
+                    and node.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
                 ):
                     node.epistemic_tier = EpistemicTier.PARAMETRIC_VERIFIED
                     changed_any = True
@@ -493,6 +498,8 @@ class SCADGEngine:
                     record = self._check_figure_pair(existing, fig_obj, new_version, mutated_roots)
                     if record is not None:
                         collisions.append(record)
+                        if fig_obj.status == NodeStatus.REJECTED:
+                            break
 
             stale_ids = self._invalidate_bfs(
                 mutated_roots,
@@ -757,9 +764,12 @@ class SCADGEngine:
         loser: str | None = None
         if winner == existing.id:
             loser = incoming.id
+            mutated_roots.append(incoming.id)
         elif winner == incoming.id:
             loser = existing.id
             mutated_roots.append(existing.id)
+        else:
+            mutated_roots.extend((existing.id, incoming.id))
 
         return CollisionRecord(
             node_a=existing.id,
@@ -781,7 +791,16 @@ class SCADGEngine:
                 deps[upstream].append(downstream)
 
         for edge in self._snapshot.edges:
-            if edge.edge_type in {EdgeType.DEPENDS_ON, EdgeType.CONDITIONAL_ON}:
+            if edge.edge_type == EdgeType.CONDITIONAL_ON:
+                src_node = self._find_node(edge.source_id)
+                dst_node = self._find_node(edge.target_id)
+                if isinstance(src_node, AssumptionNode) and not isinstance(
+                    dst_node, AssumptionNode
+                ):
+                    _link(edge.source_id, edge.target_id)
+                else:
+                    _link(edge.target_id, edge.source_id)
+            elif edge.edge_type == EdgeType.DEPENDS_ON:
                 _link(edge.target_id, edge.source_id)
             elif edge.edge_type == EdgeType.SUPPORTS:
                 _link(edge.source_id, edge.target_id)

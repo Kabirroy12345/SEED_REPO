@@ -144,6 +144,12 @@ class MessageBus:
         queue = self._queues.get(agent_id)
         if queue is None:
             return None
+        if timeout <= 0:
+            try:
+                _, _, envelope = queue.get_nowait()
+                return envelope
+            except asyncio.QueueEmpty:
+                return None
         try:
             _, _, envelope = await asyncio.wait_for(queue.get(), timeout=timeout)
             return envelope

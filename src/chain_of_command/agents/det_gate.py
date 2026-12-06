@@ -13,10 +13,7 @@ import re
 import uuid
 from typing import Any
 
-from chain_of_command.agents.constitution import (
-    is_standard_constant_value,
-    is_universal_unit_constant,
-)
+from chain_of_command.agents.constitution import is_universal_unit_constant
 from chain_of_command.contracts import SandboxProtocol, WorkspaceToolsProtocol
 from chain_of_command.graph.models import (
     CommitResult,
@@ -31,6 +28,7 @@ from chain_of_command.graph.models import (
     HesitationFlag,
     NodeStatus,
     RejectionTicket,
+    SandboxResult,
     StrictModel,
 )
 from chain_of_command.llm.parser import scan_thought_hesitation as _scan_claims_hesitation
@@ -45,7 +43,27 @@ _INACTIVE_STATUSES: frozenset[NodeStatus] = frozenset(
 )
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]\},;]+", re.IGNORECASE)
-_NODE_REF_RE = re.compile(r"\[?@[PEFACDK][A-Za-z0-9_\-]*\]?")
+_NODE_REF_RE = re.compile(
+    r"\[?@[PEFACDK][A-Za-z0-9_\-]*\]?"
+    r"|\b(?:E_(?:sbx|file|web|fetch|prompt)|[FCADK]_T\d+|A_backoff)_[A-Za-z0-9_]+\b"
+)
+
+_SMALL_LITERAL_WORDS: tuple[str, ...] = (
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+)
+_PRIMARY_EVIDENCE_TYPES: frozenset[EvidenceSourceType] = frozenset({EvidenceSourceType.FILE})
 
 # Structural / protocol / standard identifiers excluded from empirical quantity checks.
 _STRUCTURAL_ID_RES: tuple[re.Pattern[str], ...] = (
@@ -77,7 +95,8 @@ _STRUCTURAL_ID_RES: tuple[re.Pattern[str], ...] = (
         r"(?<![\$€£¥\.\d\-])\b(?:1[0-2]|[1-9])\b"
         r"(?!(?:\s*%|\s*percent|\s*(?:k|m|b|t|thousand|million|billion|trillion)\b|"
         r"\s*(?:usd|eur|gbp|jpy|ms|sec|secs|second|seconds|s|min|mins|minute|minutes|"
-        r"hr|hrs|hours?|days?|weeks?|months?|years?|kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|bytes?|bits?|pages?|mw|kw|bps)\b))"
+        r"hr|hrs|hours?|days?|weeks?|months?|years?|kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|bytes?|bits?|pages?|mw|kw|bps|"
+        r"(?:basis|percentage)\s+points?)\b))"
         r"\s+(?:[A-Za-z\-]+\s+){0,2}"
         r"(?:steps?|risks?|options?|phases?|stages?|criteria|pillars?|tracks?|layers?|"
         r"recommendations?|scenarios?|factors?|categories|category|branches?|priorities|"
@@ -114,6 +133,9 @@ _CURRENCY_SYMBOL_MAP: dict[str, str] = {
 
 _CURRENCY_CODES: frozenset[str] = frozenset(
     {"USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "INR"}
+)
+_SMALL_WORD_DISALLOWED_UNITS: frozenset[str] = (
+    frozenset({"%", "bytes", "sec", "date", "ratio"}) | _CURRENCY_CODES
 )
 
 _WORD_ONES: dict[str, int] = {
@@ -165,14 +187,14 @@ _RATIO_RE = re.compile(
 # Currency + number + optional scale: $1.2 million, -$1,200,000, $40M, USD 40B, €500k
 _CURRENCY_NUM_RE = re.compile(
     _APPROX_PREFIX_RE
-    + r"(?:(?<![A-Za-z\d])(?P<neg>-)[ \t]*)?"
+    + r"(?:(?<![A-Za-z\d])(?P<neg>-))?"
     + r"(?:(?P<sym>[\$€£¥])[ \t]*|(?P<code>USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)[ \t]+)"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|[KMBT]\b))?",
+    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|mm|mn|bn|tn|[KMBT])\b)?",
     re.IGNORECASE,
 )
 
-# Number + percent / scale / unit: 14%, -39%, 14.3%, 14 percent, 1.2M, 40 ms, 256 MB, 2,048,000 bytes/sec, 8,192-byte
+# Number + percent / scale / unit: 14%, -39%, 14.3%, 14 percent, 1.2M, 12ms, 64GB, 100x, 25 basis points, 2,048,000 bytes/sec
 _NUM_UNIT_RE = re.compile(
     _APPROX_PREFIX_RE
     + r"(?<![A-Za-z\d\.])"
@@ -181,13 +203,19 @@ _NUM_UNIT_RE = re.compile(
     + r"(?:"
     + r"[ \t]*(?P<pct>%|percent\b|pct\b)"
     + r"|[ \t]*(?P<scale>thousand|million|billion|trillion)\b"
+    + r"|(?P<unit_tight>(?:ms|sec|secs|min|mins|hr|hrs|kg|mg|ml|"
+    + r"gb|mb|kb|tb|gib|mib|kib|tib|bytes?|bits?|mw|kw|bps|rps|qps|"
+    + r"hz|khz|mhz|ghz|deg|degrees?|x)"
+    + r"(?:/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h|"
+    + r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|requests?|query|queries))?)\b"
     + r"|(?P<short_scale>[KMBT])\b"
     + r"|[ \t\-]+(?P<unit>(?:USD|EUR|GBP|JPY|ms|sec|secs|second|seconds|min|mins|minute|minutes|"
     + r"hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years|"
-    + r"kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|bytes?|bits?|(?:database[ \t]+)?pages?(?:/tx)?|mw|kw|w|bps|rps|qps|deg|degrees?|°)"
+    + r"kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|tib|bytes?|bits?|(?:database[ \t]+)?pages?(?:/tx)?|"
+    + r"mw|kw|w|bps|basis[ \t]+points?|percentage[ \t]+points?|rps|qps|hz|khz|mhz|ghz|deg|degrees?|°)"
     + r"(?:/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h|"
-    + r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|query|queries))?"
-    + r"|(?:(?:write|read)[ \t]+)?(?:transactions?|reqs?|ops?|tx|queries)/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h))\b"
+    + r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|requests?|query|queries))?"
+    + r"|(?:(?:write|read)[ \t]+)?(?:transactions?|requests?|reqs?|ops?|tx|queries)/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h))\b"
     + r")",
     re.IGNORECASE,
 )
@@ -209,10 +237,10 @@ _WORD_QUANTITY_RE = re.compile(
 # Standalone empirical numbers (decimals, comma-grouped, or bare integers >= 2 digits)
 _STANDALONE_NUM_RE = re.compile(
     _APPROX_PREFIX_RE
-    + r"(?<![A-Za-z\d\.\-/])"
+    + r"(?<![A-Za-z\d\.\-/])(?<!\d,)"
     + r"(?P<neg>-)?"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{2,})"
-    + r"(?!(?:[A-Za-z\d\./]|-\d))",
+    + r"(?!(?:[A-Za-z\d]|,\d|/\d|-\d|\.\d))",
     re.IGNORECASE,
 )
 
@@ -260,7 +288,7 @@ def normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]:
     lower_u = raw_u.lower()
     if lower_u in {"%", "percent", "pct"}:
         return value, "%"
-    if lower_u in {"bps", "basis_points", "basis points"}:
+    if lower_u in {"bps", "basis_points", "basis points", "basis_point", "basis point"}:
         return value / 100.0, "%"
 
     # Handle patterns like USD_M, USD_K, USD_B, $M, $B, M USD, EUR_M
@@ -363,6 +391,14 @@ def normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]:
         "°": "deg",
         "rps": "req/s",
         "qps": "query/s",
+        "req": "req",
+        "reqs": "req",
+        "request": "req",
+        "requests": "req",
+        "query": "query",
+        "queries": "query",
+        "percentage point": "pp",
+        "percentage points": "pp",
     }
     return value, alias_map.get(lower_u, lower_u)
 
@@ -380,6 +416,14 @@ def _units_compatible(unit_a: str, unit_b: str) -> bool:
         return True
     if ub == "%" and ua in {"ratio", "fraction"}:
         return True
+    if "/" in ua and "/" not in ub:
+        num_a, den_a = ua.split("/", 1)
+        if num_a == ub and den_a in {"days", "weeks", "months", "years"}:
+            return True
+    if "/" in ub and "/" not in ua:
+        num_b, den_b = ub.split("/", 1)
+        if num_b == ua and den_b in {"days", "weeks", "months", "years"}:
+            return True
     return ua.lower() == ub.lower()
 
 
@@ -394,6 +438,36 @@ def _sanitize_ident(name: str) -> str:
     if not cleaned or cleaned[0].isdigit():
         return f"v_{cleaned}"
     return cleaned
+
+
+class _FloatEqRewriter(ast.NodeTransformer):
+    """Rewrite single `a == b` comparisons to tolerance-safe `_coc_eq(a, b)` for IEEE-754 floats."""
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        self.generic_visit(node)
+        if len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+            return ast.copy_location(
+                ast.Call(
+                    func=ast.Name(id="_coc_eq", ctx=ast.Load()),
+                    args=[node.left, node.comparators[0]],
+                    keywords=[],
+                ),
+                node,
+            )
+        return node
+
+
+def _rewrite_constraint_float_eq(expr_ast: ast.Expression) -> tuple[str, bool]:
+    """Return compiled Python source with IEEE-754 float `==` tolerance and whether `_coc_eq` is used."""
+    used = any(
+        isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], ast.Eq)
+        for n in ast.walk(expr_ast)
+    )
+    if not used:
+        return ast.unparse(expr_ast), False
+    rewritten = _FloatEqRewriter().visit(ast.Expression(body=expr_ast.body))
+    ast.fix_missing_locations(rewritten)
+    return ast.unparse(rewritten), True
 
 
 class ExtractedQuantity(StrictModel):
@@ -572,7 +646,7 @@ class NumericMatcher:
             is_approx = bool(re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE))
             pct = m.group("pct")
             scale_word = (m.group("scale") or m.group("short_scale") or "").strip().lower()
-            unit_raw = (m.group("unit") or "").strip()
+            unit_raw = (m.group("unit_tight") or m.group("unit") or "").strip()
 
             if pct:
                 norm_val, norm_unit = val, "%"
@@ -691,6 +765,27 @@ class NumericMatcher:
             if abs(ext_val - target_value) <= unscaled_tol:
                 return True
 
+        # Symmetric case: prose includes a scaled byte/rate unit (e.g., "1.66015625 MB/sec", "5.84 GiB/hour")
+        # backed by an unannotated sandbox stdout print (e.g., "throughput_mb_sec: 1.66015625").
+        if (
+            not norm_target_unit
+            and ext_unit
+            and extracted.value != ext_val
+            and ext_unit not in _CURRENCY_CODES
+            and (ext_unit == "bytes" or "/" in ext_unit)
+        ):
+            src_eps = 1e-6 * max(1.0, abs(target_value))
+            src_half = (
+                0.5 * (10.0 ** (-extracted.precision_decimals)) + src_eps
+                if extracted.precision_decimals >= 1
+                else src_eps
+            )
+            src_tol = (
+                max(src_half, 0.015 * abs(target_value)) if extracted.is_approximate else src_half
+            )
+            if abs(extracted.value - target_value) <= src_tol:
+                return True
+
         # Handle percentage <-> decimal ratio equivalence (14% <-> 0.14)
         if ext_unit == "%" and norm_target_unit in {"", "ratio", "fraction"}:
             if abs(ext_val - (norm_target_val * 100.0)) <= tol:
@@ -763,6 +858,36 @@ def strip_unbacked_tokens(text: str, matcher: NumericMatcher | None = None) -> s
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
+_UNIT_IDENT_ALIASES: dict[str, frozenset[str]] = {
+    "ms": frozenset({"ms", "msec", "millis", "milliseconds"}),
+    "s": frozenset({"s", "sec", "secs", "second", "seconds"}),
+    "sec": frozenset({"s", "sec", "secs", "second", "seconds"}),
+    "secs": frozenset({"s", "sec", "secs", "second", "seconds"}),
+    "second": frozenset({"s", "sec", "secs", "second", "seconds"}),
+    "seconds": frozenset({"s", "sec", "secs", "second", "seconds"}),
+    "min": frozenset({"min", "mins", "minute", "minutes"}),
+    "mins": frozenset({"min", "mins", "minute", "minutes"}),
+    "minute": frozenset({"min", "mins", "minute", "minutes"}),
+    "minutes": frozenset({"min", "mins", "minute", "minutes"}),
+    "hr": frozenset({"hr", "hrs", "hour", "hours"}),
+    "hrs": frozenset({"hr", "hrs", "hour", "hours"}),
+    "hour": frozenset({"hr", "hrs", "hour", "hours"}),
+    "hours": frozenset({"hr", "hrs", "hour", "hours"}),
+    "day": frozenset({"day", "days"}),
+    "days": frozenset({"day", "days"}),
+}
+
+
+def _ident_encodes_raw_unit(ident: str, raw_unit: str) -> bool:
+    """Return True when a constraint variable name explicitly declares the figure's raw unit."""
+    unit_head = re.split(r"[/\s]+", raw_unit.strip().lower())[0]
+    if not unit_head:
+        return False
+    tokens = set(ident.lower().split("_"))
+    aliases = _UNIT_IDENT_ALIASES.get(unit_head, frozenset({unit_head}))
+    return bool(tokens & aliases)
+
+
 class DeterministicGate:
     """Stage 3A deterministic verification gate (0 LLM calls, 0% rubber-stamping)."""
 
@@ -816,14 +941,103 @@ class DeterministicGate:
                 allowed.update(self._matcher.extract_urls(ev.quote_or_stdout))
         return allowed
 
+    def _collect_evidence_texts(
+        self,
+        snapshot: GraphSnapshot,
+        delta: GraphDelta | None = None,
+        source_types: frozenset[EvidenceSourceType] | None = None,
+    ) -> list[str]:
+        allowed_types = source_types or {
+            EvidenceSourceType.PYTHON_SANDBOX,
+            EvidenceSourceType.Z3_SOLVER,
+            EvidenceSourceType.FILE,
+            EvidenceSourceType.WEB_FETCH,
+            EvidenceSourceType.WEB_SEARCH,
+        }
+        nodes = list(snapshot.evidence) + (list(delta.evidence) if delta is not None else [])
+        return [
+            e.quote_or_stdout
+            for e in nodes
+            if e.verified and e.quote_or_stdout and e.source_type in allowed_types
+        ]
+
+    def _collect_assumption_texts(
+        self,
+        snapshot: GraphSnapshot,
+        delta: GraphDelta | None = None,
+        superseded_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> list[str]:
+        """Extract text from active AssumptionNodes and EXPLICIT_ASSUMPTION claims."""
+        assumptions = [
+            a
+            for a in snapshot.assumptions
+            if a.status not in _INACTIVE_STATUSES and a.id not in superseded_ids
+        ]
+        claims = [
+            c
+            for c in snapshot.claims
+            if c.status not in _INACTIVE_STATUSES
+            and c.id not in superseded_ids
+            and c.epistemic_tier == EpistemicTier.EXPLICIT_ASSUMPTION
+        ]
+        if delta is not None:
+            assumptions.extend(a for a in delta.assumptions if a.status not in _INACTIVE_STATUSES)
+            claims.extend(
+                c
+                for c in delta.claims
+                if c.status not in _INACTIVE_STATUSES
+                and c.epistemic_tier == EpistemicTier.EXPLICIT_ASSUMPTION
+            )
+        texts: list[str] = []
+        for a in assumptions:
+            for field in (a.assumed_value_or_range, a.statement, a.sensitivity_threshold):
+                if field:
+                    texts.append(field)
+        texts.extend(c.text for c in claims if c.text)
+        return texts
+
+    def _matches_extracted(self, qty: ExtractedQuantity, ref: ExtractedQuantity) -> bool:
+        if self._matcher.values_match(qty, ref.normalized_value, ref.normalized_unit, ref.raw_text):
+            return True
+        if (
+            bool(ref.unit)
+            and ref.normalized_unit not in _CURRENCY_CODES
+            and ref.value != ref.normalized_value
+        ):
+            return self._matcher.values_match(qty, ref.value, ref.unit, ref.raw_text)
+        return False
+
+    def _matches_small_literal_source(
+        self,
+        src_text: str,
+        fig: FigureNode,
+        norm_unit: str,
+    ) -> bool:
+        """Allow explicitly cited small integers (0..9) or 'zero'..'twelve' in a cited source."""
+        if not math.isfinite(fig.value) or fig.value < 0 or fig.value > 12:
+            return False
+        n = int(fig.value)
+        if fig.value != float(n):
+            return False
+        if n > 0 and norm_unit in _SMALL_WORD_DISALLOWED_UNITS:
+            return False
+        masked = self._matcher._mask_excluded_spans(src_text)
+        if n <= 9 and re.search(
+            rf"(?<![A-Za-z\d\.\-/$€£¥])(?<!\d,){n}(?!(?:[A-Za-z\d%]|,\d|/\d|-\d|\.\d))",
+            masked,
+        ):
+            return True
+        word = _SMALL_LITERAL_WORDS[n]
+        return bool(re.search(rf"\b{word}\b", masked, re.IGNORECASE))
+
     def _match_quantity_against_figures(
         self,
         qty: ExtractedQuantity,
         active_figures: list[FigureNode],
-        assumption_texts: list[str],
-        prompt_texts: list[str] | None = None,
+        assumption_qtys: list[ExtractedQuantity],
+        backing_qtys: list[ExtractedQuantity] | None = None,
         inactive_figures: list[FigureNode] | None = None,
-        evidence_texts: list[str] | None = None,
+        primary_backing_qtys: list[ExtractedQuantity] | None = None,
     ) -> bool:
         if is_universal_unit_constant(qty.value, qty.unit, qty.raw_text):
             return True
@@ -832,29 +1046,35 @@ class DeterministicGate:
             if self._matcher.values_match(qty, fig.value, fig.unit, fig.raw_text):
                 return True
 
-        for a_text in assumption_texts:
-            for a_qty in self._matcher.extract_quantities(a_text):
-                if self._matcher.values_match(
-                    qty, a_qty.normalized_value, a_qty.normalized_unit, a_qty.raw_text
-                ):
-                    return True
+        for a_qty in assumption_qtys:
+            if self._matches_extracted(qty, a_qty):
+                return True
 
-        # Allow verbatim user-prompt facts & verified tool evidence outputs (e.g., sandbox stdout,
-        # fetched documentation quotes) unless contradicted by a DISPUTED or STALE figure.
-        backing_texts: list[str] = [*(prompt_texts or ()), *(evidence_texts or ())]
-        if backing_texts:
+        # Primary PromptFact / FILE quantities remain valid even if a downstream task backed off
+        # and turned its own FigureNodes STALE; only an actively DISPUTED figure overrides them.
+        if primary_backing_qtys:
+            disputed_conflict = any(
+                fig.status == NodeStatus.DISPUTED
+                and self._matcher.values_match(qty, fig.value, fig.unit, fig.raw_text)
+                for fig in (inactive_figures or ())
+            )
+            if not disputed_conflict:
+                for p_qty in primary_backing_qtys:
+                    if self._matches_extracted(qty, p_qty):
+                        return True
+
+        # Allow verified tool evidence outputs (e.g., sandbox stdout, fetched documentation quotes)
+        # unless contradicted by a DISPUTED or STALE figure.
+        if backing_qtys:
             blocked_by_conflict = any(
                 fig.status in {NodeStatus.DISPUTED, NodeStatus.STALE}
                 and self._matcher.values_match(qty, fig.value, fig.unit, fig.raw_text)
                 for fig in (inactive_figures or ())
             )
             if not blocked_by_conflict:
-                for b_text in backing_texts:
-                    for b_qty in self._matcher.extract_quantities(b_text):
-                        if self._matcher.values_match(
-                            qty, b_qty.normalized_value, b_qty.normalized_unit, b_qty.raw_text
-                        ):
-                            return True
+                for b_qty in backing_qtys:
+                    if self._matches_extracted(qty, b_qty):
+                        return True
         return False
 
     def _audit_figure_provenance_and_collisions(
@@ -886,15 +1106,25 @@ class DeterministicGate:
             norm_val, norm_unit = normalize_value_and_unit(fig.value, fig.unit)
 
             # 1. Origin & source_ids validation
+            if fig.id in fig.source_ids:
+                tickets.append(
+                    self._make_ticket(
+                        target_node_id=fig.id,
+                        defect_class=DefectClass.UNSOURCED_FIGURE,
+                        concrete_evidence=f"Figure '{fig.id}' self-cites its own ID in source_ids={fig.source_ids}.",
+                        required_fix="Cite independent upstream PROMPT_FACT, EVIDENCE, or FIGURE node IDs.",
+                    )
+                )
+                continue
             if fig.origin == FigureOrigin.STANDARD_CONSTANT:
-                if not is_standard_constant_value(fig.value):
+                if not is_universal_unit_constant(fig.value, fig.unit, fig.raw_text):
                     tickets.append(
                         self._make_ticket(
                             target_node_id=fig.id,
                             defect_class=DefectClass.UNSOURCED_FIGURE,
                             concrete_evidence=(
-                                f"Figure '{fig.raw_text}' ({fig.value}) claims STANDARD_CONSTANT "
-                                "origin but is not in STANDARD_CONSTANTS."
+                                f"Figure '{fig.raw_text}' ({fig.value} {fig.unit}) claims STANDARD_CONSTANT "
+                                "origin but is not a valid unit-qualified universal constant."
                             ),
                             required_fix="Cite verified source evidence or mark as EXPLICIT_ASSUMPTION.",
                         )
@@ -937,7 +1167,7 @@ class DeterministicGate:
             # 2. Check against referenced source figures/evidence for unit & denominator mismatches
             for sid in fig.source_ids:
                 src_fig = figure_by_id.get(sid)
-                if src_fig is not None:
+                if src_fig is not None and fig.origin != FigureOrigin.COMPUTED:
                     src_norm_val, src_norm_unit = normalize_value_and_unit(
                         src_fig.value, src_fig.unit
                     )
@@ -985,8 +1215,9 @@ class DeterministicGate:
                 elif sid in ev_by_id:
                     src_text = ev_by_id[sid].quote_or_stdout
 
-                if src_text and fig.origin != FigureOrigin.COMPUTED:
+                if src_text is not None and fig.origin != FigureOrigin.COMPUTED:
                     src_qtys = self._matcher.extract_quantities(src_text)
+                    matched_src = False
                     if src_qtys:
                         lower_src = src_text.lower()
                         fig_unit_low = fig.unit.strip().lower()
@@ -1000,19 +1231,39 @@ class DeterministicGate:
                             )
                             for sq in src_qtys
                         )
-                        if not matched_src:
-                            tickets.append(
-                                self._make_ticket(
-                                    target_node_id=fig.id,
-                                    defect_class=DefectClass.UNIT_MISMATCH,
-                                    concrete_evidence=(
-                                        f"Figure '{fig.id}' ({fig.raw_text}, normalized {norm_val} {norm_unit}) "
-                                        f"does not match quantities in cited source '{sid}': "
-                                        f"{[sq.raw_text for sq in src_qtys]}."
-                                    ),
-                                    required_fix="Match the exact numeric magnitude and unit in the cited source.",
-                                )
+                    if (
+                        not matched_src
+                        and not any(
+                            math.isclose(sq.value, fig.value, abs_tol=1e-9) for sq in src_qtys
+                        )
+                        and self._matches_small_literal_source(src_text, fig, norm_unit)
+                    ):
+                        matched_src = True
+                    if not src_qtys and not matched_src:
+                        tickets.append(
+                            self._make_ticket(
+                                target_node_id=fig.id,
+                                defect_class=DefectClass.UNSOURCED_FIGURE,
+                                concrete_evidence=(
+                                    f"Figure '{fig.id}' ({fig.raw_text}) cites source '{sid}' "
+                                    "which contains no extractable numeric quantities."
+                                ),
+                                required_fix="Cite a source containing the figure or declare an EXPLICIT_ASSUMPTION.",
                             )
+                        )
+                    elif not matched_src:
+                        tickets.append(
+                            self._make_ticket(
+                                target_node_id=fig.id,
+                                defect_class=DefectClass.UNIT_MISMATCH,
+                                concrete_evidence=(
+                                    f"Figure '{fig.id}' ({fig.raw_text}, normalized {norm_val} {norm_unit}) "
+                                    f"does not match quantities in cited source '{sid}': "
+                                    f"{[sq.raw_text for sq in src_qtys]}."
+                                ),
+                                required_fix="Match the exact numeric magnitude and unit in the cited source.",
+                            )
+                        )
 
             # 3. Check (entity, metric, time_scope) collisions against existing snapshot figures
             key = (
@@ -1071,7 +1322,8 @@ class DeterministicGate:
         active_figures: list[FigureNode],
     ) -> list[RejectionTicket]:
         tickets: list[RejectionTicket] = []
-        checks: dict[str, str] = {}
+        replay_checks: dict[str, str] = {}
+        constraint_checks: dict[str, str] = {}
         check_meta: dict[str, tuple[str, str, DefectClass]] = {}
 
         ev_by_id = {e.id: e for e in list(snapshot.evidence) + list(delta.evidence)}
@@ -1090,7 +1342,7 @@ class DeterministicGate:
                     has_sandbox_source = True
                     if ev.code:
                         cid = f"replay_{fig.id}"
-                        checks[cid] = ev.code
+                        replay_checks[cid] = ev.code
                         check_meta[cid] = (
                             fig.id,
                             f"Replay of COMPUTED figure '{fig.id}' via {sid}",
@@ -1145,8 +1397,12 @@ class DeterministicGate:
             m_ident = _sanitize_ident(fig.metric)
             em_ident = _sanitize_ident(f"{fig.entity}_{fig.metric}")
             if metric_counts[m_ident] == 1:
-                bindings[m_ident] = norm_val
-            bindings[em_ident] = norm_val
+                bindings[m_ident] = (
+                    fig.value if _ident_encodes_raw_unit(m_ident, fig.unit) else norm_val
+                )
+            bindings[em_ident] = (
+                fig.value if _ident_encodes_raw_unit(em_ident, fig.unit) else norm_val
+            )
 
         constraints = [
             c
@@ -1177,6 +1433,15 @@ class DeterministicGate:
                 "max",
                 "round",
                 "sum",
+                "int",
+                "float",
+                "bool",
+                "len",
+                "pow",
+                "all",
+                "any",
+                "sorted",
+                "range",
                 "True",
                 "False",
                 "math",
@@ -1188,36 +1453,59 @@ class DeterministicGate:
                 if isinstance(node, ast.Name) and node.id not in ignored_names
             }
             required_keys = set(con.bound_keys) | referenced_names
-            if not required_keys or not required_keys.issubset(bindings.keys()):
+            if not required_keys.issubset(bindings.keys()):
                 continue
 
             bound_subset = {k: bindings[k] for k in sorted(required_keys)}
+            compiled_expr, uses_eq = _rewrite_constraint_float_eq(expr_ast)
             preamble: list[str] = []
-            if "math" in con.expression_py:
+            if uses_eq or "math" in con.expression_py:
                 preamble.append("import math")
+            if uses_eq:
+                preamble.append(
+                    "_coc_eq = lambda a, b: (a == b) or ("
+                    "isinstance(a, (int, float)) and isinstance(b, (int, float)) "
+                    "and not isinstance(a, bool) and not isinstance(b, bool) "
+                    "and math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-9))"
+                )
             assign_lines = preamble + [f"{k} = {repr(v)}" for k, v in bound_subset.items()]
             fail_msg = f"Constraint {con.id} ({con.expression_py}) failed with {bound_subset}"
             snippet = (
                 "\n".join(assign_lines)
-                + f"\n_result = bool({con.expression_py})\n"
+                + f"\n_result = bool({compiled_expr})\n"
                 + "if not _result:\n"
                 + f"    raise AssertionError({repr(fail_msg)})\n"
                 + "print('CONSTRAINT_PASS')\n"
             )
             cid = f"constraint_{con.id}"
-            checks[cid] = snippet
+            constraint_checks[cid] = snippet
             check_meta[cid] = (con.id, con.expression_py, DefectClass.CONSTRAINT_VIOLATION)
 
-        if not checks:
+        if not replay_checks and not constraint_checks:
             return tickets
 
         ro_ws = getattr(self._workspace, "jail_root", None) if self._workspace is not None else None
-        batch_results = await self._sandbox.execute_batch(
-            checks,
-            _TransientSCADG(snapshot),
-            "det_gate",
-            ro_workspace=ro_ws,
-        )
+        transient_scadg = _TransientSCADG(snapshot)
+        batch_results: dict[str, SandboxResult] = {}
+        # Isolate untrusted specialist replay scripts from trusted Lead constraint checks.
+        if replay_checks:
+            batch_results.update(
+                await self._sandbox.execute_batch(
+                    replay_checks,
+                    transient_scadg,
+                    "det_gate",
+                    ro_workspace=ro_ws,
+                )
+            )
+        if constraint_checks:
+            batch_results.update(
+                await self._sandbox.execute_batch(
+                    constraint_checks,
+                    transient_scadg,
+                    "det_gate",
+                    ro_workspace=ro_ws,
+                )
+            )
 
         fig_by_id = {f.id: f for f in delta.figures}
         for cid, res in batch_results.items():
@@ -1294,15 +1582,7 @@ class DeterministicGate:
             and f.id not in superseded_ids
             and f.id not in updated_fig_ids
         ] + [f for f in delta.figures if f.status not in _INACTIVE_STATUSES]
-        assumption_texts = [
-            a.assumed_value_or_range
-            for a in snapshot.assumptions
-            if a.status not in _INACTIVE_STATUSES and a.id not in superseded_ids
-        ] + [
-            a.assumed_value_or_range
-            for a in delta.assumptions
-            if a.status not in _INACTIVE_STATUSES
-        ]
+        assumption_texts = self._collect_assumption_texts(snapshot, delta, superseded_ids)
         inactive_figures = [
             f
             for f in snapshot.figures
@@ -1312,6 +1592,15 @@ class DeterministicGate:
         ] + [f for f in delta.figures if f.status in _INACTIVE_STATUSES]
         prompt_texts = [
             p.quote for p in list(snapshot.prompt_facts) + list(delta.prompt_facts) if p.quote
+        ]
+        evidence_texts = self._collect_evidence_texts(snapshot, delta)
+        assumption_qtys = [
+            q for text in assumption_texts for q in self._matcher.extract_quantities(text)
+        ]
+        backing_qtys = [
+            q
+            for text in (*prompt_texts, *evidence_texts)
+            for q in self._matcher.extract_quantities(text)
         ]
 
         # 1. Forged URL check across draft prose and delta claims/decisions
@@ -1339,11 +1628,16 @@ class DeterministicGate:
             self._audit_figure_provenance_and_collisions(snapshot, delta, all_ids, superseded_ids)
         )
 
-        # 3. Draft prose quantity verification
+        # 3. Draft prose quantity verification (deduplicated per unique normalized quantity)
+        seen_draft_unsourced: set[tuple[float, str]] = set()
         for qty in self._matcher.extract_quantities(draft_text):
             if not self._match_quantity_against_figures(
-                qty, active_figures, assumption_texts, prompt_texts, inactive_figures
+                qty, active_figures, assumption_qtys, backing_qtys, inactive_figures
             ):
+                dedup_key = (round(qty.normalized_value, 6), qty.normalized_unit)
+                if dedup_key in seen_draft_unsourced:
+                    continue
+                seen_draft_unsourced.add(dedup_key)
                 tickets.append(
                     self._make_ticket(
                         target_node_id=delta.task_id,
@@ -1360,17 +1654,26 @@ class DeterministicGate:
                 )
 
         # 4. Claim & decision empirical quantity gate + claim lineage verification
-        rejected_ids = {
+        updated_active_ids = {
             n.id
-            for coll in (
-                snapshot.figures,
-                snapshot.assumptions,
-                snapshot.claims,
-                snapshot.decisions,
-            )
+            for coll in (delta.figures, delta.assumptions, delta.claims, delta.decisions)
             for n in coll
-            if n.status in _INACTIVE_STATUSES
-        } | superseded_ids
+            if n.status not in _INACTIVE_STATUSES
+        }
+        rejected_ids = (
+            {
+                n.id
+                for coll in (
+                    snapshot.figures,
+                    snapshot.assumptions,
+                    snapshot.claims,
+                    snapshot.decisions,
+                )
+                for n in coll
+                if n.status in _INACTIVE_STATUSES
+            }
+            - updated_active_ids
+        ) | superseded_ids
         for claim in delta.claims:
             if claim.epistemic_tier not in {
                 EpistemicTier.EXPLICIT_ASSUMPTION,
@@ -1378,7 +1681,7 @@ class DeterministicGate:
             }:
                 for qty in self._matcher.extract_quantities(claim.text):
                     if not self._match_quantity_against_figures(
-                        qty, active_figures, assumption_texts, prompt_texts, inactive_figures
+                        qty, active_figures, assumption_qtys, backing_qtys, inactive_figures
                     ):
                         tickets.append(
                             self._make_ticket(
@@ -1394,7 +1697,19 @@ class DeterministicGate:
                                 ),
                             )
                         )
-            if claim.epistemic_tier in {
+            if claim.id in claim.supported_by:
+                tickets.append(
+                    self._make_ticket(
+                        target_node_id=claim.id,
+                        defect_class=DefectClass.UNSUPPORTED_CLAIM,
+                        concrete_evidence=(
+                            f"Claim '{claim.id}' self-cites its own ID in "
+                            f"supported_by={claim.supported_by}."
+                        ),
+                        required_fix="Link claim.supported_by only to upstream SCADG node IDs.",
+                    )
+                )
+            elif claim.epistemic_tier in {
                 EpistemicTier.PROMPT_FACT,
                 EpistemicTier.SOURCE_VERIFIED,
                 EpistemicTier.COMPUTED,
@@ -1419,7 +1734,7 @@ class DeterministicGate:
         for dec in delta.decisions:
             for qty in self._matcher.extract_quantities(dec.action):
                 if not self._match_quantity_against_figures(
-                    qty, active_figures, assumption_texts, prompt_texts, inactive_figures
+                    qty, active_figures, assumption_qtys, backing_qtys, inactive_figures
                 ):
                     tickets.append(
                         self._make_ticket(
@@ -1469,26 +1784,26 @@ class DeterministicGate:
         tickets: list[RejectionTicket] = []
         allowed_urls = self._collect_allowed_urls(snapshot)
         active_figures = [f for f in snapshot.figures if f.status not in _INACTIVE_STATUSES]
-        assumption_texts = [
-            a.assumed_value_or_range
-            for a in snapshot.assumptions
-            if a.status not in _INACTIVE_STATUSES
-        ]
+        assumption_texts = self._collect_assumption_texts(snapshot)
         inactive_figures = [f for f in snapshot.figures if f.status in _INACTIVE_STATUSES]
         prompt_texts = [p.quote for p in snapshot.prompt_facts if p.quote]
-        evidence_texts = [
-            e.quote_or_stdout
-            for e in snapshot.evidence
-            if e.verified
-            and e.quote_or_stdout
-            and e.source_type
-            in {
-                EvidenceSourceType.PYTHON_SANDBOX,
-                EvidenceSourceType.Z3_SOLVER,
-                EvidenceSourceType.FILE,
-                EvidenceSourceType.WEB_FETCH,
-                EvidenceSourceType.WEB_SEARCH,
-            }
+        primary_evidence_texts = self._collect_evidence_texts(
+            snapshot, source_types=_PRIMARY_EVIDENCE_TYPES
+        )
+        evidence_texts = self._collect_evidence_texts(snapshot)
+
+        assumption_qtys = [
+            q for text in assumption_texts for q in self._matcher.extract_quantities(text)
+        ]
+        primary_backing_qtys = [
+            q
+            for text in (*prompt_texts, *primary_evidence_texts)
+            for q in self._matcher.extract_quantities(text)
+        ]
+        backing_qtys = [
+            q
+            for text in (*prompt_texts, *evidence_texts)
+            for q in self._matcher.extract_quantities(text)
         ]
 
         for url in self._matcher.extract_urls(final_text):
@@ -1509,10 +1824,10 @@ class DeterministicGate:
             if not self._match_quantity_against_figures(
                 qty,
                 active_figures,
-                assumption_texts,
-                prompt_texts,
+                assumption_qtys,
+                backing_qtys,
                 inactive_figures,
-                evidence_texts=evidence_texts,
+                primary_backing_qtys=primary_backing_qtys,
             ):
                 tickets.append(
                     self._make_ticket(

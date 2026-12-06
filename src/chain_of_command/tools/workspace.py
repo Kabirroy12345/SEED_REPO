@@ -11,6 +11,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 import weakref
@@ -28,8 +29,19 @@ from chain_of_command.graph.models import (
 )
 
 _SKIP_DIRS: frozenset[str] = frozenset(
-    {".git", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache"}
+    {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        "node_modules",
+        ".coc",
+        "dist",
+        "build",
+    }
 )
+_MAX_SEARCH_FILE_BYTES = 5 * 1024 * 1024
 _WORKSPACE_LOCKS: weakref.WeakValueDictionary[Path, asyncio.Lock] = weakref.WeakValueDictionary()
 _MAX_CACHED_RUN_ROOTS = 128
 
@@ -111,11 +123,14 @@ def _glob_match_posix(rel_posix: str, pattern: str) -> bool:
 def _atomic_write_text(target: Path, content: str) -> None:
     """Atomically write UTF-8 text via temp file in same directory + os.replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
     fd, tmp_name = tempfile.mkstemp(prefix=".coc_patch_", dir=str(target.parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             handle.write(content)
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
         os.replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -234,16 +249,17 @@ class WorkspaceTools:
         )
         coro = self._scadg.commit_delta(delta)
         try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(coro)
+            return
+        try:
             first_yield = coro.send(None)
         except StopIteration:
             return
-        try:
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(_resume_started_coro(first_yield, coro))
-            self._pending_commits.add(task)
-            task.add_done_callback(self._pending_commits.discard)
-        except RuntimeError:
-            asyncio.run(_resume_started_coro(first_yield, coro))
+        task = loop.create_task(_resume_started_coro(first_yield, coro))
+        self._pending_commits.add(task)
+        task.add_done_callback(self._pending_commits.discard)
 
     async def flush_pending_commits(self) -> None:
         """Await any background evidence commits scheduled from sync calls and surface errors."""
@@ -317,9 +333,14 @@ class WorkspaceTools:
         for rel_posix in self.list_files():
             full = jail / rel_posix
             try:
-                content = full.read_text(encoding="utf-8", errors="ignore")
+                if full.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+                    continue
+                raw = full.read_bytes()
             except OSError:
                 continue
+            if b"\x00" in raw[:8192]:
+                continue
+            content = raw.decode("utf-8", errors="ignore")
             for idx, line in enumerate(content.splitlines(), start=1):
                 if regex.search(line):
                     matches.append(f"{rel_posix}:{idx}:{line.strip()}")
@@ -470,7 +491,6 @@ class WorkspaceTools:
                 for (patch, target), backup in zip(resolved_targets, backups, strict=True):
                     _atomic_write_text(target, patch.new_content)
                     written_backups.append(backup)
-                    self._staged[patch.relative_path] = patch.model_copy(update={"applied": True})
                     applied_paths.append(patch.relative_path)
             except BaseException:
                 # Roll back any files already written in this batch.
@@ -481,6 +501,9 @@ class WorkspaceTools:
                     else:
                         target.unlink(missing_ok=True)
                 raise
+
+            for patch, _target in resolved_targets:
+                self._staged[patch.relative_path] = patch.model_copy(update={"applied": True})
 
             store.append_event(
                 run_id,

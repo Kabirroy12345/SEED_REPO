@@ -468,6 +468,193 @@ def test_observatory_launch_cancel_diffs_blind_scrub_and_offline_fonts(tmp_path:
             assert cancel_ok.status_code == 200
             assert cancel_ok.json()["cancelled"] is True
             assert cancelled_ids == ["run_team_obs"]
+
+            del_ok = client.delete("/api/runs/run_base_obs")
+            assert del_ok.status_code == 200
+            assert del_ok.json() == {"run_id": "run_base_obs", "deleted": True}
+            assert client.get("/api/runs/run_base_obs").status_code == 404
+            assert client.delete("/api/runs/run_base_obs").status_code == 404
             assert client.post("/api/runs/missing_id/cancel").status_code == 404
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_observatory_security_guards_bulk_list_delete_409_and_terminal_sse(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "obs_hardening.db")
+    try:
+        _seed_store(store)
+        store.create_run(
+            RunStatus(
+                run_id="run_active_stuck",
+                run_type="team",
+                state=RunState.RUNNING,
+                profile="slm",
+                model="Qwen/Qwen3-8B",
+                progress=0.4,
+                phase="running",
+            ),
+            "Active run that refuses cancel",
+        )
+
+        async def _launcher(payload: dict[str, object]) -> dict[str, object]:
+            return {"mode": payload["mode"], "run_ids": ["r1"], "primary_run_id": "r1"}
+
+        async def _stuck_canceller(run_id: str) -> dict[str, object]:
+            return {"run_id": run_id, "cancelled": False, "state": "RUNNING"}
+
+        app = create_observatory_app(
+            store,
+            run_launcher=_launcher,
+            run_canceller=_stuck_canceller,
+        )
+
+        with TestClient(app) as client:
+            # 1. Content-Type enforcement (415) on /api/runs/launch
+            bad_ct = client.post(
+                "/api/runs/launch",
+                content='{"prompt":"hi"}',
+                headers={"Content-Type": "text/plain"},
+            )
+            assert bad_ct.status_code == 415
+
+            # 2. Same-origin / loopback Host + Origin guards (403) on POST & DELETE
+            assert (
+                client.post(
+                    "/api/runs/launch",
+                    json={"prompt": "hi"},
+                    headers={"Host": "127.0.0.1:8765", "Origin": "http://evil.example"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    "/api/runs/run_team_obs/cancel",
+                    headers={"Host": "evil.example:8765"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.delete(
+                    "/api/runs/run_base_obs",
+                    headers={"Host": "127.0.0.1:8765", "Sec-Fetch-Site": "cross-site"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    "/api/runs/launch",
+                    json={"prompt": "ok"},
+                    headers={
+                        "Host": "127.0.0.1:8765",
+                        "Origin": "http://127.0.0.1:8765",
+                    },
+                ).status_code
+                == 202
+            )
+
+            # 3. delete_run returns 409 when canceller reports cancelled=False on still-active run
+            stuck_del = client.delete("/api/runs/run_active_stuck")
+            assert stuck_del.status_code == 409
+            assert store.get_run_status("run_active_stuck") is not None
+
+            # 4. UI static HTML/JS sanity (cache-bust, dead symbol cleanup, canonical schema fields)
+            html = client.get("/").text
+            assert "/static/app.js?v=4" in html
+            for dead_sym in ("ic-chevron-down", "ic-arrow-left", "ic-eye-off"):
+                assert dead_sym not in html
+            app_js = client.get("/static/app.js").text
+            assert "rationale_ids" in app_js
+            assert "expression_py" in app_js
+            assert "created_at" in app_js
+            assert "snapshot_sync" in app_js
+            assert "computation_code" not in app_js
+
+        # 5. Terminal SSE exits immediately after snapshot_sync when max_events is omitted
+        chunks: list[str] = []
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+        ) as aclient:
+            async with aclient.stream("GET", "/api/runs/run_team_obs/stream") as resp:
+                assert resp.status_code == 200
+                async for line in resp.aiter_lines():
+                    if line:
+                        chunks.append(line)
+        assert "event: snapshot_sync" in "\n".join(chunks)
+
+        # 6. list_runs uses bulk list_runs_with_prompts when available
+        class _BulkStoreProxy:
+            def __init__(self, inner: RunStore) -> None:
+                self._inner = inner
+                self.bulk_calls = 0
+
+            def list_runs_with_prompts(self, limit: int = 50) -> list[tuple[RunStatus, str]]:
+                self.bulk_calls += 1
+                return [
+                    (r, self._inner.get_run_prompt(r.run_id) or "")
+                    for r in self._inner.list_runs(limit=limit)
+                ]
+
+            def get_run_prompt(self, _run_id: str) -> str:
+                raise AssertionError(
+                    "Per-row get_run_prompt should not run when bulk method exists"
+                )
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        proxy = _BulkStoreProxy(store)
+        bulk_app = create_observatory_app(proxy)  # type: ignore[arg-type] # reason: proxy wraps RunStore for bulk list test
+        with TestClient(bulk_app) as tc:
+            runs_resp = tc.get("/api/runs")
+            assert runs_resp.status_code == 200
+            assert proxy.bulk_calls == 1
+            assert any(r["prompt_preview"] for r in runs_resp.json()["runs"])
+    finally:
+        store.close()
+
+
+def test_fallback_comparator_syncs_unscaled_table_zero_pct_usd_m_and_markers() -> None:
+    from chain_of_command.observatory._shared import _normalize_value_and_unit
+    from chain_of_command.observatory.app import _ReadOnlyFallbackComparator
+
+    assert _normalize_value_and_unit(1.2, "USD_M") == (1_200_000.0, "USD")
+
+    comp = _ReadOnlyFallbackComparator()
+    sym = SymmetricComparator()
+    prompt = "WAL rate is 117.1875 MiB/min and budget is $1.2M."
+    prose = (
+        "| Metric | Value |\n|---|---|\n| WAL (MiB/min) | 117.1875 |\n"
+        "Overhead is 0% under $1,200,000 cap. Decision flips if traffic doubles; insufficient data for Q4."
+    )
+    fb_metrics = comp.analyze_prose(prompt, prose, [], run_id="r_fb")
+    sym_metrics = sym.analyze_prose(prompt, prose, [], run_id="r_fb")
+    assert fb_metrics.unbacked_figures_count == 0
+    assert fb_metrics.unbacked_figures_count == sym_metrics.unbacked_figures_count
+    assert fb_metrics.assumption_markers == sym_metrics.assumption_markers >= 1
+    assert fb_metrics.gap_markers == sym_metrics.gap_markers >= 1
+    assert comp.analyze_prose(prompt, "Speedup 2x.", [], run_id="r_fb").unbacked_figures == ["2x"]
+
+
+def test_scrub_blind_output_drops_empty_source_cols_and_leaks() -> None:
+    from chain_of_command.observatory._shared import scrub_blind_output
+
+    raw = (
+        "## Audit\n\n"
+        "Throughput is verified (satisfying @E_sbx_1234) under GLOBAL_INVARIANTS and @A_backoff_F_T2_6.\n\n"
+        "| Metric | Value | Source |\n"
+        "|---|---|---|\n"
+        "| Throughput | 1.74 MB/sec | @E_sbx_1234 |\n"
+        "| Queue | 76,500 webhooks | E_file_1_24709365, @F_T1_2 |\n"
+    )
+    cleaned = scrub_blind_output(raw)
+    assert "GLOBAL_INVARIANTS" not in cleaned
+    assert "A_backoff" not in cleaned
+    assert "E_file_1_24709365" not in cleaned
+    assert "(satisfying" not in cleaned
+    assert "| Source |" not in cleaned
+    assert "| 1.74 MB/sec |" in cleaned
+    assert "| Queue | 76,500 webhooks |" in cleaned

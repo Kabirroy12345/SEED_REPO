@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from chain_of_command.agents.det_gate import NumericMatcher, strip_unbacked_tokens
+from chain_of_command.agents.det_gate import NumericMatcher, _TransientSCADG, strip_unbacked_tokens
 from chain_of_command.contracts import (
     BudgetGovernorProtocol,
     DeterministicGateProtocol,
@@ -24,6 +24,7 @@ from chain_of_command.graph.models import (
     DefectClass,
     EdgeType,
     EpistemicTier,
+    EvidenceNode,
     GraphDelta,
     GraphEdge,
     GraphSnapshot,
@@ -37,7 +38,8 @@ logger = logging.getLogger(__name__)
 
 _STYLE_ONLY_RE = re.compile(
     r"\b(?:tone|style|stylistic|phrasing|wording|formatting|readability|verbose|wordy|"
-    r"polish|flow|clarity|could be clearer|sounds?\s+better|nicer|rephrase)\b",
+    r"polish|prose\s+flow|writing\s+flow|narrative\s+flow|clarity|could be clearer|"
+    r"sounds?\s+better|nicer|rephrase)\b",
     re.IGNORECASE,
 )
 
@@ -75,7 +77,6 @@ class _TaskLoopState:
     rework_cycles: int = 0
     best_defect_sum: int = 10**9
     best_version: int = 0
-    best_snapshot: GraphSnapshot | None = None
     prev_defect_sum: int | None = None
     prev_failing_nodes: set[str] = field(default_factory=set)
     cleared_nodes: set[str] = field(default_factory=set)
@@ -158,11 +159,6 @@ class LoopController:
         self.cascade_waves_used += 1
         return True
 
-    def get_best_snapshot(self, task_id: str) -> GraphSnapshot | None:
-        """Return the best-so-far snapshot tracked for ``task_id``."""
-        state = self._tasks.get(task_id)
-        return state.best_snapshot if state is not None else None
-
     def validate_rejection_contract(self, ticket: RejectionTicket) -> bool:
         """Validate falsification-proof rejection contract (drops DEFECTBED style false alarms)."""
         return validate_ticket_contract(ticket)
@@ -192,7 +188,6 @@ class LoopController:
             state.cleared_nodes.update(scoped_nodes)
             state.best_defect_sum = 0
             state.best_version = snapshot.version
-            state.best_snapshot = snapshot.model_copy(deep=True)
             state.prev_defect_sum = 0
             state.prev_failing_nodes = set()
             state.attempts += 1
@@ -243,7 +238,6 @@ class LoopController:
         if total_defects < state.best_defect_sum:
             state.best_defect_sum = total_defects
             state.best_version = snapshot.version
-            state.best_snapshot = snapshot.model_copy(deep=True)
 
         state.attempts += 1
         state.prev_defect_sum = total_defects
@@ -314,6 +308,7 @@ class LoopController:
                     "You execute bounded Conformal Back-Off. Return ONLY valid JSON with key "
                     "'actions': list of {node_id, strategy, revised_text, parameter_name, "
                     "assumed_value_or_range, sensitivity_threshold, python_check, conditional_on}. "
+                    "revised_text MUST be a non-empty plain-English string (never null). "
                     "Allowed strategies: STRIP_PRECISION, PROMOTE_ASSUMPTION_WITH_THRESHOLD, "
                     "MARK_KNOWLEDGE_GAP, BRANCH_CONDITIONAL. Never introduce any new unbacked numbers or URLs."
                 ),
@@ -329,142 +324,151 @@ class LoopController:
         handled_ids: set[str] = set()
 
         snapshot_node_ids = snapshot.all_node_ids()
-        try:
-            resp, parsed = await llm.complete_json_with_repair(
-                messages,
-                max_tokens=512,
-                thinking_mode="off",
-            )
-            if self._budget is not None:
-                self._budget.record_call(resp.input_tokens, resp.output_tokens)
-            payload = (
-                parsed.payload if parsed.payload and isinstance(parsed.payload, dict) else None
-            )
-            raw_actions: list[dict[str, Any]] = (
-                payload.get("actions", [])
-                if payload and isinstance(payload.get("actions"), list)
-                else []
-            )
-            if raw_actions:
-                new_claims: list[ClaimNode] = []
-                new_assumptions: list[AssumptionNode] = []
-                new_edges: list[GraphEdge] = []
-                for item in raw_actions:
-                    if not isinstance(item, dict):
-                        continue
-                    nid = str(item.get("node_id", "")).strip()
-                    strategy = str(item.get("strategy", "")).strip().upper()
-                    revised_text = str(item.get("revised_text", "")).strip()
-                    if not nid or not revised_text:
-                        continue
-
-                    if strategy == "PROMOTE_ASSUMPTION_WITH_THRESHOLD":
-                        param = str(item.get("parameter_name") or nid).strip()
-                        val_range = str(item.get("assumed_value_or_range") or "").strip()
-                        threshold = str(item.get("sensitivity_threshold") or "").strip()
-                        py_check = str(item.get("python_check") or "").strip()
-                        if py_check:
-                            _ev, sbx_res = await sandbox.execute(
-                                py_check, scadg, "conformal_backoff"
-                            )
-                            if sbx_res.ok and sbx_res.stdout.strip():
-                                threshold = sbx_res.stdout.strip()[:200]
-                        if not val_range or not threshold:
+        if self._budget is None or not self._budget.exhausted():
+            try:
+                resp, parsed = await llm.complete_json_with_repair(
+                    messages,
+                    max_tokens=512,
+                    thinking_mode="off",
+                )
+                if self._budget is not None:
+                    self._budget.record_call(resp.input_tokens, resp.output_tokens)
+                payload = (
+                    parsed.payload if parsed.payload and isinstance(parsed.payload, dict) else None
+                )
+                raw_actions: list[dict[str, Any]] = (
+                    payload.get("actions", [])
+                    if payload and isinstance(payload.get("actions"), list)
+                    else []
+                )
+                if raw_actions:
+                    new_evidence: list[EvidenceNode] = []
+                    new_claims: list[ClaimNode] = []
+                    new_assumptions: list[AssumptionNode] = []
+                    new_edges: list[GraphEdge] = []
+                    transient_scadg = _TransientSCADG(snapshot)
+                    for item in raw_actions:
+                        if not isinstance(item, dict):
                             continue
-                        handled_ids.add(nid)
-                        draft_parts.append(revised_text)
-                        a_id = f"A_backoff_{nid}"
-                        new_assumptions.append(
-                            AssumptionNode(
-                                id=a_id,
-                                statement=revised_text,
-                                parameter_name=param,
-                                assumed_value_or_range=val_range,
-                                sensitivity_threshold=threshold,
-                                owner_agent="conformal_backoff",
-                                status=NodeStatus.BACKED_OFF,
-                            )
-                        )
-                        new_claims.append(
-                            ClaimNode(
-                                id=f"{nid}_backed_off",
-                                text=revised_text,
-                                epistemic_tier=EpistemicTier.EXPLICIT_ASSUMPTION,
-                                supported_by=[a_id],
-                                owner_agent="conformal_backoff",
-                                status=NodeStatus.BACKED_OFF,
-                            )
-                        )
-                        if nid in snapshot_node_ids:
-                            new_edges.append(
-                                GraphEdge(
-                                    source_id=f"{nid}_backed_off",
-                                    target_id=nid,
-                                    edge_type=EdgeType.SUPERSEDES,
-                                    reason="Conformal back-off promoted to explicit assumption",
-                                )
-                            )
-                    elif strategy == "BRANCH_CONDITIONAL":
-                        cond_target = str(item.get("conditional_on") or nid).strip()
-                        handled_ids.add(nid)
-                        draft_parts.append(revised_text)
-                        new_claims.append(
-                            ClaimNode(
-                                id=f"{nid}_conditional",
-                                text=revised_text,
-                                epistemic_tier=EpistemicTier.EXPLICIT_ASSUMPTION,
-                                supported_by=[nid] if nid in snapshot_node_ids else [],
-                                owner_agent="conformal_backoff",
-                                status=NodeStatus.BACKED_OFF,
-                            )
-                        )
-                        if cond_target in snapshot_node_ids:
-                            new_edges.append(
-                                GraphEdge(
-                                    source_id=f"{nid}_conditional",
-                                    target_id=cond_target,
-                                    edge_type=EdgeType.CONDITIONAL_ON,
-                                    reason="Preserved unresolved contradiction as conditional branch",
-                                )
-                            )
-                    else:
-                        # STRIP_PRECISION or MARK_KNOWLEDGE_GAP
-                        handled_ids.add(nid)
-                        draft_parts.append(revised_text)
-                        tier = EpistemicTier.KNOWLEDGE_GAP
-                        new_claims.append(
-                            ClaimNode(
-                                id=f"{nid}_backed_off",
-                                text=revised_text,
-                                epistemic_tier=tier,
-                                supported_by=[],
-                                owner_agent="conformal_backoff",
-                                status=NodeStatus.BACKED_OFF,
-                            )
-                        )
-                        if nid in snapshot_node_ids:
-                            new_edges.append(
-                                GraphEdge(
-                                    source_id=f"{nid}_backed_off",
-                                    target_id=nid,
-                                    edge_type=EdgeType.SUPERSEDES,
-                                    reason=f"Conformal back-off ({strategy or 'MARK_KNOWLEDGE_GAP'})",
-                                )
-                            )
+                        nid = str(item.get("node_id", "")).strip()
+                        strategy = str(item.get("strategy", "")).strip().upper()
+                        raw_rev = item.get("revised_text")
+                        revised_text = str(raw_rev).strip() if raw_rev is not None else ""
+                        if not nid or not revised_text or revised_text.lower() in {"none", "null"}:
+                            continue
 
-                if handled_ids >= set(target_ids):
-                    candidate_delta = GraphDelta(
-                        agent_id="conformal_backoff",
-                        task_id="conformal_backoff",
-                        assumptions=new_assumptions,
-                        claims=new_claims,
-                        edges=new_edges,
-                    )
-        except Exception as exc:
-            logger.warning(
-                "Conformal back-off micro-call failed; using deterministic fallback: %s", exc
-            )
-            candidate_delta = None
+                        if strategy == "PROMOTE_ASSUMPTION_WITH_THRESHOLD":
+                            param = str(item.get("parameter_name") or nid).strip()
+                            val_range = str(item.get("assumed_value_or_range") or "").strip()
+                            threshold = str(item.get("sensitivity_threshold") or "").strip()
+                            py_check = str(item.get("python_check") or "").strip()
+                            py_ev: EvidenceNode | None = None
+                            if py_check:
+                                ev, sbx_res = await sandbox.execute(
+                                    py_check, transient_scadg, "conformal_backoff"
+                                )
+                                if sbx_res.ok and sbx_res.stdout.strip():
+                                    threshold = sbx_res.stdout.strip()[:200]
+                                    py_ev = ev
+                            if not val_range or not threshold:
+                                continue
+                            if py_ev is not None:
+                                new_evidence.append(py_ev)
+                            handled_ids.add(nid)
+                            draft_parts.append(revised_text)
+                            a_id = f"A_backoff_{nid}"
+                            new_assumptions.append(
+                                AssumptionNode(
+                                    id=a_id,
+                                    statement=revised_text,
+                                    parameter_name=param,
+                                    assumed_value_or_range=val_range,
+                                    sensitivity_threshold=threshold,
+                                    owner_agent="conformal_backoff",
+                                    status=NodeStatus.BACKED_OFF,
+                                )
+                            )
+                            new_claims.append(
+                                ClaimNode(
+                                    id=f"{nid}_backed_off",
+                                    text=revised_text,
+                                    epistemic_tier=EpistemicTier.EXPLICIT_ASSUMPTION,
+                                    supported_by=[a_id],
+                                    owner_agent="conformal_backoff",
+                                    status=NodeStatus.BACKED_OFF,
+                                )
+                            )
+                            if nid in snapshot_node_ids:
+                                new_edges.append(
+                                    GraphEdge(
+                                        source_id=f"{nid}_backed_off",
+                                        target_id=nid,
+                                        edge_type=EdgeType.SUPERSEDES,
+                                        reason="Conformal back-off promoted to explicit assumption",
+                                    )
+                                )
+                        elif strategy == "BRANCH_CONDITIONAL":
+                            cond_target = str(item.get("conditional_on") or nid).strip()
+                            handled_ids.add(nid)
+                            draft_parts.append(revised_text)
+                            new_claims.append(
+                                ClaimNode(
+                                    id=f"{nid}_conditional",
+                                    text=revised_text,
+                                    epistemic_tier=EpistemicTier.EXPLICIT_ASSUMPTION,
+                                    supported_by=[nid] if nid in snapshot_node_ids else [],
+                                    owner_agent="conformal_backoff",
+                                    status=NodeStatus.BACKED_OFF,
+                                )
+                            )
+                            if cond_target in snapshot_node_ids:
+                                new_edges.append(
+                                    GraphEdge(
+                                        source_id=f"{nid}_conditional",
+                                        target_id=cond_target,
+                                        edge_type=EdgeType.CONDITIONAL_ON,
+                                        reason="Preserved unresolved contradiction as conditional branch",
+                                    )
+                                )
+                        else:
+                            # STRIP_PRECISION or MARK_KNOWLEDGE_GAP
+                            handled_ids.add(nid)
+                            draft_parts.append(revised_text)
+                            tier = EpistemicTier.KNOWLEDGE_GAP
+                            new_claims.append(
+                                ClaimNode(
+                                    id=f"{nid}_backed_off",
+                                    text=revised_text,
+                                    epistemic_tier=tier,
+                                    supported_by=[],
+                                    owner_agent="conformal_backoff",
+                                    status=NodeStatus.BACKED_OFF,
+                                )
+                            )
+                            if nid in snapshot_node_ids:
+                                new_edges.append(
+                                    GraphEdge(
+                                        source_id=f"{nid}_backed_off",
+                                        target_id=nid,
+                                        edge_type=EdgeType.SUPERSEDES,
+                                        reason=f"Conformal back-off ({strategy or 'MARK_KNOWLEDGE_GAP'})",
+                                    )
+                                )
+
+                    if handled_ids >= set(target_ids):
+                        candidate_delta = GraphDelta(
+                            agent_id="conformal_backoff",
+                            task_id="conformal_backoff",
+                            evidence=new_evidence,
+                            assumptions=new_assumptions,
+                            claims=new_claims,
+                            edges=new_edges,
+                        )
+            except Exception as exc:
+                logger.warning(
+                    "Conformal back-off micro-call failed; using deterministic fallback: %s", exc
+                )
+                candidate_delta = None
 
         # Verify the 1-shot LLM micro-call strictly through Stage 3A DeterministicGate
         if candidate_delta is not None:
@@ -519,15 +523,38 @@ class LoopController:
                 stripped = (
                     strip_unbacked_tokens(orig_claim.text, matcher)
                     if orig_claim
-                    else f"Unverified assertion for {nid} downgraded to knowledge gap."
+                    else "Unverified finding requires direct primary-source verification."
                 )
-                defect_summary = ", ".join(sorted({t.defect_class.value for t in node_tickets}))
+                reason_labels = {
+                    "UNSOURCED_FIGURE": "missing primary-source backing",
+                    "CITATION_FORGERY": "unverified URL or citation",
+                    "ARITHMETIC_MISMATCH": "unreconciled calculation",
+                    "UNIT_MISMATCH": "unit or scale mismatch",
+                    "CONSTRAINT_VIOLATION": "failed constraint check",
+                    "ASSUMPTION_UNDECLARED": "undeclared assumption or threshold",
+                    "UNBOUND_QUALIFIER": "missing scope qualifier",
+                    "FALSE_CERTAINTY": "unsupported certainty",
+                    "HESITATION_FLAG": "uncertain reasoning",
+                    "CAUSAL_LEAP": "unsupported causal jump",
+                    "CROSS_STEP_INCONSISTENCY": "conflict with prior findings",
+                    "SCHEMA_VIOLATION": "incomplete verification record",
+                }
+                reasons = ", ".join(
+                    sorted(
+                        {
+                            reason_labels.get(
+                                t.defect_class.value, t.defect_class.value.lower().replace("_", " ")
+                            )
+                            for t in node_tickets
+                        }
+                    )
+                )
                 fallback_claims.append(
                     ClaimNode(
                         id=f"{nid}_gap",
                         text=(
                             f"[KNOWLEDGE_GAP] {stripped} "
-                            f"(Requires direct primary-source verification; defect: {defect_summary}.)"
+                            f"(Requires direct primary-source verification: {reasons}.)"
                         ),
                         epistemic_tier=EpistemicTier.KNOWLEDGE_GAP,
                         supported_by=[],

@@ -660,3 +660,239 @@ def test_resolve_default_orchestrator_wires_real_main_orchestrator(tmp_path: Pat
         assert isinstance(orch, OrchestratorProtocol)
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_workspace_blank_narrowing_failed_task_and_terminal_cancel(
+    tmp_path: Path,
+) -> None:
+    root_dir = tmp_path / "repo"
+    sub_dir = root_dir / "sub"
+    sub_dir.mkdir(parents=True)
+
+    cfg_no_ws = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    cfg_ws = resolve_config(
+        env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"},
+        tool_args={"workspace_root": str(root_dir)},
+    )
+    store = RunStore(tmp_path / "mcp_edge.db")
+    seen_ws: list[Path | None] = []
+
+    class _WsRecorderOrchestrator:
+        def __init__(self, c: RuntimeConfig, s: RunStore, *, should_fail: bool = False) -> None:
+            self._c = c
+            self._s = s
+            self._should_fail = should_fail
+
+        async def run(
+            self,
+            prompt: str,
+            *,
+            run_id: str | None = None,
+            workspace_path: Path | None = None,
+            apply_patches: bool = True,
+            blind_output: bool = True,
+            progress_cb: Any = None,
+        ) -> RunResult:
+            seen_ws.append(workspace_path)
+            if self._should_fail:
+                raise RuntimeError("boom-background")
+            rid = run_id or "run_ws_ok"
+            return RunResult(
+                run_id=rid,
+                status=RunStatus(
+                    run_id=rid,
+                    run_type="team",
+                    state=RunState.COMPLETED,
+                    profile=self._c.profile.name,
+                    model=self._c.endpoint.model,
+                    progress=1.0,
+                    phase="completed",
+                ),
+                final_answer="ok",
+                snapshot=GraphSnapshot(run_id=rid),
+            )
+
+    try:
+        # 1. Blank workspace_path="" normalizes to None when server has no workspace_root
+        _mcp0, state0 = create_mcp_server(cfg_no_ws, store)
+        assert state0.validate_workspace_path("", cfg_no_ws) is None
+        assert state0.validate_workspace_path("   ", cfg_no_ws) is None
+
+        # 2. Omitted/blank workspace_path preserves narrowed resolved_cfg.workspace_root in start_task
+        mcp_ws, state_ws = create_mcp_server(
+            cfg_ws,
+            store,
+            orchestrator_factory=lambda c, s: _WsRecorderOrchestrator(c, s),  # type: ignore[arg-type] # reason: RunStore satisfies RunStoreProtocol
+        )
+        narrowed_cfg = cfg_ws.model_copy(update={"workspace_root": sub_dir})
+        assert state_ws.validate_workspace_path("", narrowed_cfg) == sub_dir
+
+        async with Client(mcp_ws, mode="legacy") as client:
+            started = await client.call_tool(
+                "start_task",
+                {"prompt": "Check narrowed workspace", "workspace_path": ""},
+                meta={"x-coc-workspace-root": str(sub_dir)},
+            )
+            rid = json.loads(started.content[0].text)["run_id"]  # type: ignore[union-attr] # reason: TextContent
+            await client.call_tool("get_task_result", {"run_id": rid})
+            assert seen_ws[-1] == sub_dir
+
+            # 3. cancel_task on already COMPLETED run returns cancelled=False and preserves state
+            cancel_done = await client.call_tool("cancel_task", {"run_id": rid})
+            cancel_payload = json.loads(cancel_done.content[0].text)  # type: ignore[union-attr] # reason: TextContent
+            assert cancel_payload == {"run_id": rid, "cancelled": False, "state": "COMPLETED"}
+
+        # 4. Failing background task retrieves exception in done callback cleanly + cancel on FAILED
+        mcp_fail, _state_fail = create_mcp_server(
+            cfg_no_ws,
+            store,
+            orchestrator_factory=lambda c, s: _WsRecorderOrchestrator(c, s, should_fail=True),  # type: ignore[arg-type] # reason: RunStore satisfies RunStoreProtocol
+        )
+        async with Client(mcp_fail, mode="legacy") as client_fail:
+            started_f = await client_fail.call_tool("start_task", {"prompt": "Trigger failure"})
+            rid_f = json.loads(started_f.content[0].text)["run_id"]  # type: ignore[union-attr] # reason: TextContent
+            await asyncio.sleep(0.05)
+            st_f = store.get_run_status(rid_f)
+            assert st_f is not None and st_f.state == RunState.FAILED
+
+            cancel_failed = await client_fail.call_tool("cancel_task", {"run_id": rid_f})
+            assert json.loads(cancel_failed.content[0].text) == {  # type: ignore[union-attr] # reason: TextContent
+                "run_id": rid_f,
+                "cancelled": False,
+                "state": "FAILED",
+            }
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_cli_observatory_controller_security_ab_patches_shared_cancel_and_ui_loopback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "vllm",
+            "COC_LLM_MODEL": "Qwen/Qwen3-8B",
+            "COC_LLM_BASE_URL": "http://127.0.0.1:8001/v1",
+            "COC_LLM_API_KEY": "server-secret",
+        },
+        tool_args={"data_dir": str(tmp_path / "coc_data")},
+    )
+    store = RunStore(tmp_path / "ctrl.db")
+    try:
+        # 1. _resolve_launch_config ignores base_url and api_key overrides from Observatory payload
+        shared_mcp_tasks: dict[str, asyncio.Task[Any]] = {}
+        ctrl = cli._ObservatoryRunController(
+            cfg,
+            store,
+            external_tasks=shared_mcp_tasks,
+            cancel_timeout_sec=0.05,
+        )
+        resolved = ctrl._resolve_launch_config(
+            {
+                "provider": "vllm",
+                "base_url": "https://attacker.example/v1",
+                "api_key": "injected-key",
+            }
+        )
+        assert resolved.endpoint.base_url == "http://127.0.0.1:8001/v1"
+        assert resolved.endpoint.api_key == "server-secret"
+
+        # 2. ab_pair forces apply_patches=False on both team and baseline spawns
+        spawn_flags: list[tuple[str, bool]] = []
+        monkeypatch.setattr(
+            ctrl,
+            "_spawn_team",
+            lambda rid, prompt, c, ws, apply_patches: spawn_flags.append(("team", apply_patches)),
+        )
+        monkeypatch.setattr(
+            ctrl,
+            "_spawn_baseline",
+            lambda rid, prompt, c, ws, apply_patches: spawn_flags.append(
+                ("baseline", apply_patches)
+            ),
+        )
+        await ctrl.launch({"prompt": "Compare A/B", "mode": "ab_pair", "apply_patches": True})
+        assert spawn_flags == [("team", False), ("baseline", False)]
+
+        # 3. Shared MCP task can be cancelled via Observatory controller
+        store.create_run(
+            RunStatus(
+                run_id="mcp_shared_1",
+                run_type="team",
+                state=RunState.RUNNING,
+                profile="slm",
+                model="Qwen/Qwen3-8B",
+            ),
+            "MCP run",
+        )
+        shared_mcp_tasks["mcp_shared_1"] = asyncio.create_task(asyncio.sleep(10))
+        res_shared = await ctrl.cancel("mcp_shared_1")
+        assert res_shared["cancelled"] is True
+        assert shared_mcp_tasks["mcp_shared_1"].cancelled()
+
+        # 4. Task still alive after cancel timeout returns cancelled=False
+        store.create_run(
+            RunStatus(
+                run_id="stubborn_1",
+                run_type="team",
+                state=RunState.RUNNING,
+                profile="slm",
+                model="Qwen/Qwen3-8B",
+            ),
+            "Stubborn task",
+        )
+        release = asyncio.Event()
+
+        async def _stubborn() -> None:
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                await release.wait()
+
+        stubborn_task = asyncio.create_task(_stubborn())
+        ctrl._tasks["stubborn_1"] = stubborn_task
+        await asyncio.sleep(0.01)
+        res_stuck = await ctrl.cancel("stubborn_1")
+        assert res_stuck == {"run_id": "stubborn_1", "cancelled": False, "state": "RUNNING"}
+        release.set()
+        await stubborn_task
+
+        # 5. _serve_async binds Observatory --ui-port to 127.0.0.1 even when --host 0.0.0.0
+        seen_hosts: list[tuple[int, str]] = []
+
+        class _FakeServer:
+            def __init__(self, config: uvicorn.Config) -> None:
+                self.config = config
+                seen_hosts.append((config.port, config.host))
+
+            async def serve(self) -> None:
+                await asyncio.sleep(0.01)
+
+        monkeypatch.setattr(cli.uvicorn, "Server", _FakeServer)
+        parser = cli.build_parser()
+        args = parser.parse_args(
+            [
+                "serve",
+                "--transport",
+                "http",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "8000",
+                "--ui-port",
+                "8765",
+                "--auth-token",
+                "tok",
+                "--data-dir",
+                str(tmp_path / "serve_data"),
+            ]
+        )
+        assert await cli._serve_async(args) == 0
+        host_by_port = dict(seen_hosts)
+        assert host_by_port[8765] == "127.0.0.1"
+        assert host_by_port[8000] == "0.0.0.0"
+    finally:
+        store.close()

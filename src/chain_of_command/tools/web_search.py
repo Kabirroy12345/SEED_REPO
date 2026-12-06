@@ -48,11 +48,25 @@ _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
 )
 
 
+_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
+
+
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True for any non-global address (loopback, private, CGNAT, link-local, multicast, reserved)."""
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return not ip.ipv4_mapped.is_global
-    return not ip.is_global
+    """Return True for any non-global, multicast, reserved, private, or NAT64 address."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_blocked_ip(ip.ipv4_mapped)
+        if ip in _NAT64_NETWORK:
+            return True
+    return (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -208,14 +222,15 @@ class WebTools:
         # Shorthand numeric IPv4 encodings (e.g., 127.1, 2130706433, 0x7f000001)
         try:
             packed = socket.inet_aton(host)
+        except OSError:
+            packed = None
+        if packed is not None:
             shorthand_ip = ipaddress.IPv4Address(packed)
             if _is_blocked_ip(shorthand_ip):
                 raise PermissionError(
                     f"SSRF blocked: shorthand target IP '{host}' resolves to '{shorthand_ip}'."
                 )
             return str(shorthand_ip)
-        except OSError:
-            pass
 
         # DNS resolution check on real network calls (skipped for injected unit-test MockTransport)
         if self._transport is None:
@@ -254,7 +269,11 @@ class WebTools:
         ip_host = f"[{clean_ip}]" if ":" in clean_ip else clean_ip
         netloc_pinned = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
         pinned_url = parsed._replace(netloc=netloc_pinned).geturl()
-        headers = {"Host": parsed.netloc}
+        host_name = parsed.hostname or ""
+        host_hdr = f"[{host_name}]" if ":" in host_name else host_name
+        if parsed.port is not None:
+            host_hdr = f"{host_hdr}:{parsed.port}"
+        headers = {"Host": host_hdr} if host_hdr else {}
         extensions: dict[str, Any] = (
             {"sni_hostname": parsed.hostname}
             if parsed.scheme == "https" and parsed.hostname

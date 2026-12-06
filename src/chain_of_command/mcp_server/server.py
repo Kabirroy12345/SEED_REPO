@@ -176,17 +176,28 @@ class ServerRuntimeState:
         resolved_cfg: RuntimeConfig,
     ) -> Path | None:
         """Enforce server `workspace_root` jail on caller-supplied `workspace_path`."""
-        server_root = self.base_config.workspace_root or resolved_cfg.workspace_root
-        if workspace_path is None:
-            return server_root
-        candidate = Path(workspace_path)
+        ws_str = (workspace_path or "").strip()
+        if not ws_str:
+            if (
+                self.base_config.workspace_root is not None
+                and resolved_cfg.workspace_root is not None
+            ):
+                resolved_server = self.base_config.workspace_root.resolve()
+                resolved_req = resolved_cfg.workspace_root.resolve()
+                if not resolved_req.is_relative_to(resolved_server):
+                    raise PermissionError(
+                        f"workspace_path '{resolved_req}' escapes server workspace_root '{resolved_server}'."
+                    )
+            return resolved_cfg.workspace_root or self.base_config.workspace_root
+        candidate = Path(ws_str)
         resolved_ws = candidate.resolve()
-        if server_root is not None:
-            resolved_server = server_root.resolve()
-            if not resolved_ws.is_relative_to(resolved_server):
-                raise PermissionError(
-                    f"workspace_path '{workspace_path}' escapes server workspace_root '{resolved_server}'."
-                )
+        for root in (self.base_config.workspace_root, resolved_cfg.workspace_root):
+            if root is not None:
+                resolved_root = root.resolve()
+                if not resolved_ws.is_relative_to(resolved_root):
+                    raise PermissionError(
+                        f"workspace_path '{ws_str}' escapes server workspace_root '{resolved_root}'."
+                    )
         return candidate
 
     def __post_init__(self) -> None:
@@ -462,42 +473,13 @@ def create_mcp_server(
         store.create_run(pending_status, prompt)
         store.append_event(rid, "run_queued", {"prompt": prompt, "model": cfg.endpoint.model})
 
-        # Snapshot per-request headers & meta before spawning background task so BYOK survives return.
-        captured_headers: dict[str, str] = dict(_HTTP_BYOK_HEADERS.get() or {})
-        captured_meta: dict[str, Any] = {}
-        if ctx is not None and getattr(ctx, "_request_context", None) is not None:
-            if ctx.headers:
-                for raw_k, raw_v in ctx.headers.items():
-                    lowered = str(raw_k).strip().lower()
-                    if lowered in _BYOK_HEADER_KEYS and raw_v:
-                        captured_headers[lowered] = str(raw_v).strip()
-            if ctx.request_context.meta is not None:
-                for mk, mv in dict(ctx.request_context.meta).items():
-                    if mv is not None:
-                        captured_meta[str(mk)] = mv
-        merged_request_meta: dict[str, Any] = {**captured_headers, **captured_meta}
-
         async def _runner() -> RunResult:
-            token = _HTTP_BYOK_HEADERS.set(captured_headers or None)
             try:
-                resolved_bg = resolve_config(
-                    env=state.env,
-                    stored=state.stored_overrides,
-                    tool_args=tool_args,
-                    request_meta=merged_request_meta or None,
-                )
-                if state.base_config.workspace_root is not None:
-                    resolved_bg = resolved_bg.model_copy(
-                        update={"workspace_root": state.base_config.workspace_root}
-                    )
-                bg_ws = state.validate_workspace_path(workspace_path, resolved_bg)
-                if ws_validated is not None and bg_ws is None:
-                    bg_ws = ws_validated
-                orchestrator = state.orchestrator_factory(resolved_bg, store)
+                orchestrator = state.orchestrator_factory(cfg, store)
                 res = await orchestrator.run(
                     prompt,
                     run_id=rid,
-                    workspace_path=bg_ws,
+                    workspace_path=ws_validated,
                     apply_patches=apply_patches,
                     blind_output=blind_output,
                     progress_cb=None,
@@ -545,12 +527,16 @@ def create_mcp_server(
                 )
                 store.append_event(rid, "run_failed", {"error": err_msg})
                 raise
-            finally:
-                _HTTP_BYOK_HEADERS.reset(token)
 
         task = asyncio.create_task(_runner(), name=f"coc-{rid}")
         state.tasks[rid] = task
-        task.add_done_callback(lambda _done_task, run_key=rid: state.tasks.pop(run_key, None))
+
+        def _on_task_done(done_task: asyncio.Task[RunResult], run_key: str = rid) -> None:
+            state.tasks.pop(run_key, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_on_task_done)
         return {
             "run_id": rid,
             "state": RunState.PENDING.value,
@@ -634,12 +620,15 @@ def create_mcp_server(
         if task is None and status is None:
             raise ToolError(f"Unknown run_id: '{run_id}'")
 
+        cancelled_live = False
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            cancelled_live = task.cancelled()
 
         latest = store.get_run_status(run_id)
-        if latest is not None and latest.state not in {RunState.COMPLETED, RunState.FAILED}:
+        terminal = {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}
+        if latest is not None and latest.state not in terminal:
             updated = latest.model_copy(
                 update={
                     "state": RunState.CANCELLED,
@@ -650,8 +639,13 @@ def create_mcp_server(
             )
             store.update_run_status(updated)
             store.append_event(run_id, "run_cancelled", {"run_id": run_id})
+            return {"run_id": run_id, "cancelled": True, "state": RunState.CANCELLED.value}
 
-        return {"run_id": run_id, "cancelled": True, "state": RunState.CANCELLED.value}
+        return {
+            "run_id": run_id,
+            "cancelled": cancelled_live,
+            "state": latest.state.value if latest is not None else RunState.CANCELLED.value,
+        }
 
     @mcp.tool(
         name="rollback_patches",

@@ -864,3 +864,182 @@ async def test_audit3_benign_promotion_preserves_dependents_while_content_change
     )
     assert rev_res.stale_node_ids == ["C1"]
     assert {c.id: c.status for c in engine.get_snapshot().claims}["C1"] == NodeStatus.STALE
+
+
+async def test_scadg_collision_atms_break_and_terminal_status_guard() -> None:
+    engine = SCADGEngine("run_col_guard")
+    # Seed matching PROMPT ($100) and ASSUMPTION ($100) figures for the same key.
+    await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_1",
+            task_id="T1",
+            figures=[
+                FigureNode(
+                    id="F_prompt",
+                    entity="acme",
+                    metric="price",
+                    value=100.0,
+                    raw_text="$100",
+                    unit="USD",
+                    origin=FigureOrigin.PROMPT,
+                    owner_agent="spec_1",
+                ),
+                FigureNode(
+                    id="F_assump_ok",
+                    entity="acme",
+                    metric="price",
+                    value=100.0,
+                    raw_text="$100",
+                    unit="USD",
+                    origin=FigureOrigin.ASSUMPTION,
+                    owner_agent="spec_1",
+                ),
+            ],
+        )
+    )
+    # Conflicting lower-tier F_bad loses to F_prompt, breaks loop (F_assump_ok untouched),
+    # and invalidates C_bad in the same delta.
+    res = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_2",
+            task_id="T2",
+            figures=[
+                FigureNode(
+                    id="F_bad",
+                    entity="acme",
+                    metric="price",
+                    value=500.0,
+                    raw_text="$500",
+                    unit="USD",
+                    origin=FigureOrigin.ASSUMPTION,
+                    owner_agent="spec_2",
+                )
+            ],
+            claims=[
+                ClaimNode(
+                    id="C_bad",
+                    text="Price is $500",
+                    epistemic_tier=EpistemicTier.DERIVED,
+                    supported_by=["F_bad"],
+                    owner_agent="spec_2",
+                )
+            ],
+        )
+    )
+    assert len(res.collisions) == 1
+    assert "C_bad" in res.stale_node_ids
+    snap = engine.get_snapshot()
+    figs = {f.id: f.status for f in snap.figures}
+    assert figs["F_bad"] == NodeStatus.REJECTED
+    assert figs["F_assump_ok"] == NodeStatus.PROPOSED
+
+    # Equal-tier DISPUTED collision invalidates dependents of BOTH existing and incoming figures.
+    await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_3",
+            task_id="T3",
+            figures=[
+                FigureNode(
+                    id="F_eq1",
+                    entity="beta",
+                    metric="rate",
+                    value=5.0,
+                    raw_text="5%",
+                    unit="%",
+                    origin=FigureOrigin.ASSUMPTION,
+                    owner_agent="spec_3",
+                )
+            ],
+            claims=[
+                ClaimNode(
+                    id="C_eq1",
+                    text="Uses F_eq1",
+                    epistemic_tier=EpistemicTier.DERIVED,
+                    supported_by=["F_eq1"],
+                    owner_agent="spec_3",
+                )
+            ],
+        )
+    )
+    eq_res = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_4",
+            task_id="T4",
+            figures=[
+                FigureNode(
+                    id="F_eq2",
+                    entity="beta",
+                    metric="rate",
+                    value=15.0,
+                    raw_text="15%",
+                    unit="%",
+                    origin=FigureOrigin.ASSUMPTION,
+                    owner_agent="spec_4",
+                )
+            ],
+            claims=[
+                ClaimNode(
+                    id="C_eq2",
+                    text="Uses F_eq2",
+                    epistemic_tier=EpistemicTier.DERIVED,
+                    supported_by=["F_eq2"],
+                    owner_agent="spec_4",
+                )
+            ],
+        )
+    )
+    assert set(eq_res.stale_node_ids) >= {"C_eq1", "C_eq2"}
+
+    # set_node_statuses must never promote REJECTED or SUPERSEDED nodes back to VERIFIED.
+    await engine.set_node_statuses({"F_assump_ok": NodeStatus.SUPERSEDED})
+    await engine.set_node_statuses(
+        {"F_bad": NodeStatus.VERIFIED, "F_assump_ok": NodeStatus.VERIFIED}
+    )
+    figs_after = {f.id: f.status for f in engine.get_snapshot().figures}
+    assert figs_after["F_bad"] == NodeStatus.REJECTED
+    assert figs_after["F_assump_ok"] == NodeStatus.SUPERSEDED
+
+
+def test_store_rollback_monotonic_cache_delete_guard_and_bulk_prompts(tmp_path: Path) -> None:
+    import pytest
+
+    store = RunStore(tmp_path / "guard.db", max_cached_snapshots=2)
+    try:
+        # _run_write rolls back cleanly on BaseException (not just Exception).
+        def _abort(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO events (run_id, event_type, payload_json, created_at) VALUES ('r0', 'e', '{}', 'now')"
+            )
+            raise KeyboardInterrupt("simulated abort")
+
+        with pytest.raises(KeyboardInterrupt):
+            store._run_write(_abort)
+        assert store._conn.in_transaction is False
+        assert store.list_events("r0") == []
+
+        # Monotonic snapshot versioning prevents stale writes in both cache and SQLite.
+        s1 = _make_status("run_a", RunState.RUNNING)
+        s2 = _make_status("run_b", RunState.COMPLETED)
+        store.create_run(s1, "Prompt A")
+        store.create_run(s2, "Prompt B")
+        store.save_graph_snapshot(GraphSnapshot(run_id="run_a", version=3))
+        store.save_graph_snapshot(GraphSnapshot(run_id="run_a", version=1))
+        loaded_a = store.load_graph_snapshot("run_a")
+        assert loaded_a is not None and loaded_a.version == 3
+        store.flush_and_evict("run_a")
+        store.save_graph_snapshot(GraphSnapshot(run_id="run_a", version=2))
+        loaded_a2 = store.load_graph_snapshot("run_a")
+        assert loaded_a2 is not None and loaded_a2.version == 3
+
+        # Bulk list_runs_with_prompts returns ordered (RunStatus, prompt) pairs.
+        pairs = store.list_runs_with_prompts(limit=10)
+        assert [(st.run_id, p) for st, p in pairs] == [("run_b", "Prompt B"), ("run_a", "Prompt A")]
+
+        # Deleted run_id cannot be resurrected by late update_run_status or save_graph_snapshot.
+        assert store.delete_run("run_a") is True
+        store.update_run_status(s1.model_copy(update={"state": RunState.COMPLETED}))
+        store.save_graph_snapshot(GraphSnapshot(run_id="run_a", version=9))
+        assert store.get_run_status("run_a") is None
+        assert store.load_graph_snapshot("run_a") is None
+    finally:
+        store.close()

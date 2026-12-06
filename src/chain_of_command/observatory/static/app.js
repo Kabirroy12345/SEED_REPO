@@ -11,15 +11,22 @@ const ACTIVE_STATES = new Set([
 const LIVE_SSE_EVENTS = [
   "run_queued",
   "run_started",
+  "planning_started",
+  "plan_compiled",
   "plan_created",
   "task_started",
   "task_completed",
+  "task_failed",
   "node_committed",
   "peer_message",
   "audit_rejected",
+  "rework_dispatched",
   "rework_triggered",
+  "atms_invalidation",
   "patch_staged",
   "patches_applied",
+  "patches_rolled_back",
+  "synthesis_completed",
   "baseline_tool_call",
   "run_completed",
   "run_failed",
@@ -54,11 +61,15 @@ const state = {
   compareVote: null,
   sse: null,
   sseTimer: null,
+  liveClockTimer: null,
+  livePollTimer: null,
   theme: "light",
   leftRailCollapsed: false,
   rightRailCollapsed: false,
   promptToggledByRun: new Map(),
   highlightedPatchId: null,
+  pendingDeleteRunId: null,
+  pendingDeleteTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -210,8 +221,9 @@ function renderInlineMd(escapedLine, nodeIndex) {
   text = text.replace(/\$\$([^$\n]+?)\$\$/g, (_m, expr) =>
     stash(`<span class="math-inline">${formatMathExpr(expr)}</span>`),
   );
-  text = text.replace(/\$(?!\d[\d,.\s]*\$)([^$\n]*?[\\_^{}=][^$\n]*?)\$/g, (_m, expr) =>
-    stash(`<span class="math-inline">${formatMathExpr(expr)}</span>`),
+  text = text.replace(
+    /\$(?!\s)(?!\d[\d,.]*[KMBTkmbt]?(?:\s|\$))([^$\n]*?[\\_^{}=][^$\n]*?)(?<!\s)\$/g,
+    (_m, expr) => stash(`<span class="math-inline">${formatMathExpr(expr)}</span>`),
   );
   text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) =>
     stash(`<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`),
@@ -219,7 +231,9 @@ function renderInlineMd(escapedLine, nodeIndex) {
   text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, "<em>$1</em>");
   text = linkCitations(text, nodeIndex);
-  text = text.replace(/%%INLINETOK_(\d+)%%/g, (_m, idx) => tokens[Number(idx)] || "");
+  for (let pass = 0; pass < 3 && text.includes("%%INLINETOK_"); pass += 1) {
+    text = text.replace(/%%INLINETOK_(\d+)%%/g, (_m, idx) => tokens[Number(idx)] || "");
+  }
   return text;
 }
 
@@ -444,11 +458,16 @@ function buildNodeIndex(detail) {
     for (const sid of claim.supported_by || []) link(claim.id, sid);
   }
   for (const dec of snap.decisions || []) {
-    for (const sid of dec.supported_by || []) link(dec.id, sid);
-    for (const aid of dec.depends_on_assumptions || []) link(dec.id, aid);
+    for (const sid of dec.rationale_ids || dec.supported_by || []) link(dec.id, sid);
+    for (const did of dec.depends_on || []) link(dec.id, did);
+    for (const cid of dec.conditional_on || dec.depends_on_assumptions || []) {
+      if (index.has(cid)) link(dec.id, cid);
+    }
   }
   for (const cons of snap.constraints || []) {
-    for (const sid of cons.source_ids || []) link(cons.id, sid);
+    for (const sid of cons.bound_keys || cons.source_ids || []) {
+      if (index.has(sid)) link(cons.id, sid);
+    }
   }
   for (const edge of snap.edges || []) {
     const etype = String(edge.edge_type || "").toUpperCase();
@@ -544,7 +563,9 @@ async function apiJson(url, options = {}) {
     data = { error: text || `HTTP ${res.status}` };
   }
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -616,12 +637,26 @@ async function selectRun(runId, { preserveNode = null } = {}) {
   if (switched) {
     state.tracedNodeId = null;
     state.inspectedNodeId = preserveNode || null;
+    state.scadgKind = "all";
+    state.scadgStatus = "all";
+    state.scadgSearch = "";
+    if ($("scadg-kind-filter")) $("scadg-kind-filter").value = "all";
+    if ($("scadg-status-filter")) $("scadg-status-filter").value = "all";
+    if ($("scadg-search")) $("scadg-search").value = "";
   }
   closeAllDrawers();
   renderRunConcourse();
   await loadRunDetail(runId, { animateFlap: switched });
   attachSseIfActive();
   syncUrlState();
+}
+
+function renderActiveView() {
+  if (state.activeView === "verdict") renderVerdictView();
+  else if (state.activeView === "dag") renderDagView();
+  else if (state.activeView === "scadg") renderScadgView();
+  else if (state.activeView === "comms") renderCommsView();
+  else if (state.activeView === "rework") renderReworkView();
 }
 
 async function loadRunDetail(runId, { animateFlap = false } = {}) {
@@ -640,13 +675,10 @@ async function loadRunDetail(runId, { animateFlap = false } = {}) {
     }
 
     renderHeaderAndStages({ animateFlap });
-    renderVerdictView();
-    renderDagView();
-    renderScadgView();
-    renderCommsView();
-    renderReworkView();
+    renderActiveView();
     renderInspector();
   } catch (err) {
+    if (err?.status === 404) closeSse();
     showToast(`Failed to load run: ${err.message}`);
   }
 }
@@ -688,6 +720,14 @@ function closeSse() {
     clearTimeout(state.sseTimer);
     state.sseTimer = null;
   }
+  if (state.liveClockTimer) {
+    clearInterval(state.liveClockTimer);
+    state.liveClockTimer = null;
+  }
+  if (state.livePollTimer) {
+    clearInterval(state.livePollTimer);
+    state.livePollTimer = null;
+  }
 }
 
 function updateSseBadge(mode, label) {
@@ -722,7 +762,7 @@ function attachSseIfActive() {
       if (state.activeRunId !== runId) return;
       await loadRunDetail(runId, { animateFlap: false });
       await fetchRuns({ autoSelect: false });
-      if (isTerminal) {
+      if (isTerminal || !isRunActive(state.detail?.status?.state)) {
         closeSse();
         const latestVer = state.detail?.snapshot?.version ?? 0;
         const latestState = state.detail?.status?.state || "COMPLETED";
@@ -731,6 +771,22 @@ function attachSseIfActive() {
     }, 180);
   };
 
+  es.addEventListener("snapshot_sync", (ev) => {
+    try {
+      const msg = JSON.parse(ev.data || "{}");
+      const syncStatus = msg?.payload?.status;
+      const syncVer = Number(msg?.payload?.snapshot_version ?? 0);
+      const curVer = Number(state.detail?.snapshot?.version ?? 0);
+      if (syncStatus?.state && !isRunActive(syncStatus.state)) {
+        scheduleRefresh(true);
+      } else if (syncVer > curVer) {
+        scheduleRefresh(false);
+      }
+    } catch {
+      // ignore malformed snapshot_sync payloads
+    }
+  });
+
   for (const evType of LIVE_SSE_EVENTS) {
     es.addEventListener(evType, () => {
       const terminal = TERMINAL_SSE_EVENTS.has(evType);
@@ -738,6 +794,22 @@ function attachSseIfActive() {
       scheduleRefresh(terminal);
     });
   }
+
+  state.liveClockTimer = setInterval(() => {
+    const el = $("live-elapsed");
+    const st = state.detail?.status;
+    if (!el || !st || !isRunActive(st.state)) return;
+    const sec = st.started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(st.started_at)) / 1000)) : 0;
+    el.textContent = `${formatLatency(sec)} elapsed`;
+  }, 1000);
+
+  state.livePollTimer = setInterval(() => {
+    if (state.activeRunId !== runId || !isRunActive(state.detail?.status?.state)) {
+      closeSse();
+      return;
+    }
+    scheduleRefresh(false);
+  }, 4000);
 
   es.onerror = () => {
     if (!isRunActive(state.detail?.status?.state)) {
@@ -789,6 +861,63 @@ function renderEmptyState() {
   updateSseBadge("synced", "NO RUNS");
 }
 
+function syncDeleteButtonState() {
+  const btn = $("btn-delete-run");
+  const lbl = $("btn-delete-run-label");
+  if (!btn || !lbl) return;
+  const rid = state.activeRunId;
+  btn.disabled = !rid;
+  const confirming = Boolean(rid && state.pendingDeleteRunId === rid);
+  btn.classList.toggle("confirming", confirming);
+  lbl.textContent = confirming ? "Confirm Delete?" : "Delete";
+}
+
+async function handleDeleteRunClick(runId) {
+  if (!runId) return;
+  if (state.pendingDeleteRunId !== runId) {
+    state.pendingDeleteRunId = runId;
+    if (state.pendingDeleteTimer) clearTimeout(state.pendingDeleteTimer);
+    state.pendingDeleteTimer = setTimeout(() => {
+      if (state.pendingDeleteRunId === runId) {
+        state.pendingDeleteRunId = null;
+        renderRunConcourse();
+        syncDeleteButtonState();
+      }
+    }, 3500);
+    renderRunConcourse();
+    syncDeleteButtonState();
+    return;
+  }
+
+  state.pendingDeleteRunId = null;
+  if (state.pendingDeleteTimer) {
+    clearTimeout(state.pendingDeleteTimer);
+    state.pendingDeleteTimer = null;
+  }
+  try {
+    if (state.activeRunId === runId) closeSse();
+    await apiJson(`/api/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+    state.runs = state.runs.filter((r) => r.run_id !== runId);
+    assignGateCodes(state.runs);
+    if (state.activeRunId === runId) {
+      state.activeRunId = null;
+      state.detail = null;
+    }
+    renderRunConcourse();
+    populateCompareSelects();
+    if (state.runs.length > 0 && !state.activeRunId) {
+      await selectRun(state.runs[0].run_id);
+    } else if (state.runs.length === 0) {
+      renderEmptyState();
+    }
+    syncDeleteButtonState();
+    showToast(`Deleted run ${runId}`);
+  } catch (err) {
+    syncDeleteButtonState();
+    showToast(`Delete failed: ${err.message}`);
+  }
+}
+
 function renderRunConcourse() {
   const list = $("run-list");
   const totalEl = $("runs-total-count");
@@ -819,8 +948,9 @@ function renderRunConcourse() {
       const title = r.prompt_preview || `${String(r.run_type || "team").toUpperCase()} Run`;
       const lat = formatLatency(r.latency_sec);
       const calls = `${r.llm_calls ?? 0} calls`;
+      const confirming = state.pendingDeleteRunId === rid;
       return `
-        <li>
+        <li class="run-list-item">
           <button type="button" class="run-row-btn${isSelected ? " active" : ""}" data-run-id="${escapeHtml(rid)}" aria-current="${isSelected ? "true" : "false"}">
             <span class="run-gate-tile">${escapeHtml(gate)}</span>
             <span class="run-row-body">
@@ -833,6 +963,15 @@ function renderRunConcourse() {
               </span>
               <span class="run-row-id">${escapeHtml(rid)} · ${escapeHtml(r.model || "")}</span>
             </span>
+          </button>
+          <button
+            type="button"
+            class="btn-run-delete${confirming ? " confirming" : ""}"
+            data-delete-run="${escapeHtml(rid)}"
+            aria-label="${confirming ? `Confirm delete run ${escapeHtml(rid)}` : `Delete run ${escapeHtml(rid)}`}"
+            title="${confirming ? "Click again to permanently delete this run" : "Delete run"}"
+          >
+            ${confirming ? "<span>Confirm</span>" : '<svg class="ic ic-xs" aria-hidden="true"><use href="#ic-trash"/></svg>'}
           </button>
         </li>`;
     })
@@ -912,6 +1051,13 @@ function renderHeaderAndStages({ animateFlap = false } = {}) {
   if (patchesApplied > 0) metaBits.push(`${patchesApplied} patch${patchesApplied > 1 ? "es" : ""} applied`);
   $("header-run-meta").textContent = metaBits.join(" · ");
 
+  const tasks = snap.tasks || [];
+  const verifiedTasks = tasks.filter((t) => t.status === "VERIFIED").length;
+  const hasPartialTasks = tasks.some((t) => t.status === "FAILED" || t.status === "BACKED_OFF");
+  const isBaselineRawTool =
+    String(status.run_type || "").toLowerCase() === "baseline" &&
+    /^\s*(?:```(?:json)?\s*)?\{\s*"(?:tool|tool_calls)"\s*:/.test(detail.final_answer || "");
+
   // Overhead verdict signal tag
   const pill = $("header-verdict-pill");
   const pillText = $("header-verdict-text");
@@ -926,9 +1072,15 @@ function renderHeaderAndStages({ animateFlap = false } = {}) {
   } else if (runState === "CANCELLED") {
     pill.classList.add("is-warn");
     pillText.textContent = "CANCELLED";
+  } else if (isBaselineRawTool) {
+    pill.classList.add("is-fault");
+    pillText.textContent = "MALFORMED TOOL OUTPUT";
   } else if (audit && (audit.unbacked_figures_count > 0 || audit.unverified_urls_count > 0)) {
     pill.classList.add("is-warn");
     pillText.textContent = `${audit.unbacked_figures_count} UNBACKED`;
+  } else if (hasPartialTasks) {
+    pill.classList.add("is-warn");
+    pillText.textContent = `PARTIAL (${verifiedTasks}/${tasks.length}) · 0 UNBACKED`;
   } else {
     pill.classList.add("is-verified");
     pillText.textContent = audit ? "VERIFIED · 0 UNBACKED" : "COMPLETED";
@@ -982,8 +1134,6 @@ function renderHeaderAndStages({ animateFlap = false } = {}) {
     if (s) s.textContent = subText;
   };
 
-  const tasks = snap.tasks || [];
-  const verifiedTasks = tasks.filter((t) => t.status === "VERIFIED").length;
   setStage(
     "stage-plan-val",
     "stage-plan-sub",
@@ -1020,27 +1170,43 @@ function renderHeaderAndStages({ animateFlap = false } = {}) {
     );
   } else if (runState === "FAILED") {
     setStage("stage-verdict-val", "stage-verdict-sub", "Blocked", "See error alert below", "state-fault");
+  } else if (isBaselineRawTool) {
+    setStage("stage-verdict-val", "stage-verdict-sub", "Raw Tool JSON", "Baseline failed to finalize prose", "state-fault");
   } else if (audit) {
     const clean = audit.unbacked_figures_count === 0 && audit.unverified_urls_count === 0;
     const figN = audit.extracted_figures_count;
-    setStage(
-      "stage-verdict-val",
-      "stage-verdict-sub",
-      clean ? "0 Unbacked" : `${audit.unbacked_figures_count} Unbacked`,
-      `${figN} figure${figN === 1 ? "" : "s"} audited`,
-      clean ? "state-verified" : "state-fault",
-    );
+    if (clean && hasPartialTasks) {
+      setStage(
+        "stage-verdict-val",
+        "stage-verdict-sub",
+        `Partial (${verifiedTasks}/${tasks.length})`,
+        `${figN} figure${figN === 1 ? "" : "s"} audited · 0 unbacked`,
+        "state-warn",
+      );
+    } else {
+      setStage(
+        "stage-verdict-val",
+        "stage-verdict-sub",
+        clean ? "0 Unbacked" : `${audit.unbacked_figures_count} Unbacked`,
+        `${figN} figure${figN === 1 ? "" : "s"} audited`,
+        clean ? "state-verified" : "state-fault",
+      );
+    }
   } else {
     setStage("stage-verdict-val", "stage-verdict-sub", runState, "No final prose emitted", "state-muted");
   }
 
-  // Error or Cancelled Alert Banner
+  // Error, Cancelled, or Malformed Baseline Output Alert Banner
   const alertEl = $("run-alert-banner");
-  if (runState === "FAILED" || runState === "CANCELLED") {
-    alertEl.className = `alert-band ${runState === "FAILED" ? "alert-error" : "alert-warn"}`;
+  if (runState === "FAILED" || runState === "CANCELLED" || isBaselineRawTool) {
+    alertEl.className = `alert-band ${runState === "CANCELLED" ? "alert-warn" : "alert-error"}`;
+    const alertLabel = isBaselineRawTool ? "MALFORMED TOOL OUTPUT" : runState;
+    const alertMsg = isBaselineRawTool
+      ? "Single-Agent Baseline emitted raw unparsed tool-call JSON instead of a finished answer."
+      : status.error || "Run did not finish cleanly.";
     alertEl.innerHTML = `
       <div>
-        <strong>${escapeHtml(runState)}:</strong> ${escapeHtml(status.error || "Run did not finish cleanly.")}
+        <strong>${escapeHtml(alertLabel)}:</strong> ${escapeHtml(alertMsg)}
       </div>
       <button type="button" class="btn-inline-action" id="btn-alert-relaunch">Re-launch Prompt</button>
     `;
@@ -1085,10 +1251,13 @@ function renderVerdictView() {
   const liveBoard = $("verdict-live-board");
   if (isRunActive(status.state)) {
     const pct = Math.max(4, Math.min(100, Math.round((status.progress || 0) * 100)));
+    const elapsedSec = status.started_at
+      ? Math.max(0, Math.floor((Date.now() - Date.parse(status.started_at)) / 1000))
+      : 0;
     const tail = (detail.events || []).slice(-6).reverse();
     liveBoard.innerHTML = `
       <div class="flap-header">
-        <span>LIVE EXECUTION · ${escapeHtml(status.state)} (${escapeHtml(status.phase || "running")})</span>
+        <span>LIVE EXECUTION · ${escapeHtml(status.state)} (${escapeHtml(status.phase || "running")}) · <span id="live-elapsed">${escapeHtml(formatLatency(elapsedSec))} elapsed</span></span>
         <span>${pct}% · ${formatNumber(status.llm_calls)} CALLS · ${formatNumber(status.input_tokens + status.output_tokens)} TOKENS</span>
       </div>
       <div class="flap-progress-track"><div class="flap-progress-fill" style="width:${pct}%"></div></div>
@@ -1152,23 +1321,47 @@ function renderVerdictView() {
   if (detail.final_answer) {
     mdEl.innerHTML = renderMarkdown(detail.final_answer, state.nodeIndex);
   } else if (isRunActive(status.state)) {
-    mdEl.innerHTML =
-      '<p class="state-muted">Verification pipeline is in progress. Final synthesized output will appear here automatically when auditors clear the graph.</p>';
+    const plannedTasks = snap.tasks || [];
+    if (plannedTasks.length > 0) {
+      mdEl.innerHTML = `<p class="state-muted">Compiled ${plannedTasks.length} DAG task${plannedTasks.length === 1 ? "" : "s"} — executing and verifying:</p><ul>${plannedTasks
+        .map(
+          (t) =>
+            `<li><strong>${escapeHtml(t.task_id)}</strong> (${escapeHtml(t.status || "PENDING")}${t.depends_on?.length ? ` · after ${escapeHtml(t.depends_on.join(", "))}` : ""}): ${escapeHtml(t.title || t.objective || "")}</li>`,
+        )
+        .join("")}</ul>`;
+    } else {
+      mdEl.innerHTML =
+        '<p class="state-muted">Lead Architect is extracting @P prompt facts, hard invariants, and checking whether to split into parallel DAG tasks. Compiled tasks will appear here as soon as planning completes.</p>';
+    }
   } else {
     mdEl.innerHTML =
       '<div class="empty-bay"><p class="empty-lead">No final synthesized answer was recorded for this run. Inspect the DAG Corridors or Runtime Event Telemetry to trace where execution halted.</p></div>';
   }
 
-  // Bottom Grounded Quantities & Evidence quick-anchor bar
+  // Bottom Grounded Quantities & Evidence quick-anchor bar (active figures + deduplicated evidence)
   const bar = $("verdict-figures-bar");
   const chipList = $("verdict-figures-list");
+  const inactiveStatuses = new Set(["REJECTED", "SUPERSEDED", "STALE", "DISPUTED"]);
+  const allFigs = snap.figures || [];
+  const activeFigs = allFigs.filter((f) => !inactiveStatuses.has(String(f.status || "").toUpperCase()));
+  const chosenFigs = activeFigs.length > 0 ? activeFigs : allFigs;
+
+  const seenEvKeys = new Set();
+  const dedupedEv = [];
+  for (const e of snap.evidence || []) {
+    const locKey = `${e.source_type || ""}::${e.locator || e.url || e.id}`;
+    if (e.locator && seenEvKeys.has(locKey)) continue;
+    seenEvKeys.add(locKey);
+    dedupedEv.push(e);
+  }
+
   const anchors = [
-    ...(snap.figures || []).map((f) => ({
+    ...chosenFigs.map((f) => ({
       id: f.id,
       label: `${f.raw_text || f.value} ${f.metric || ""}`.trim(),
       tag: f.origin || "FIGURE",
     })),
-    ...(snap.evidence || []).map((e) => ({
+    ...dedupedEv.map((e) => ({
       id: e.id,
       label: e.locator || e.source_type,
       tag: e.source_type,
@@ -1177,14 +1370,16 @@ function renderVerdictView() {
 
   if (anchors.length > 0) {
     chipList.innerHTML = anchors
-      .map(
-        (a) => `
-          <button type="button" class="anchor-btn" data-inspect-id="${escapeHtml(a.id)}">
+      .map((a) => {
+        const cleanLbl = a.label.replace(/\s+/g, " ").trim();
+        const shortLbl = cleanLbl.length > 42 ? `${cleanLbl.slice(0, 41).trimEnd()}…` : cleanLbl;
+        return `
+          <button type="button" class="anchor-btn" data-inspect-id="${escapeHtml(a.id)}" title="${escapeHtml(cleanLbl)}">
             <code>@${escapeHtml(a.id)}</code>
-            <span>${escapeHtml(a.label.slice(0, 46))}</span>
+            <span>${escapeHtml(shortLbl)}</span>
             <span class="badge">${escapeHtml(a.tag)}</span>
-          </button>`,
-      )
+          </button>`;
+      })
       .join("");
     bar.removeAttribute("hidden");
   } else {
@@ -1268,15 +1463,15 @@ function renderDagView() {
   const sortedWaveKeys = [...waves.keys()].sort((a, b) => a - b);
 
   const boxW = 282;
-  const boxH = 104;
-  const colGap = 54;
-  const rowGap = 20;
+  const boxH = 100;
+  const colGap = 48;
+  const rowGap = 14;
   const padX = 16;
-  const padY = 38;
+  const padY = 28;
 
   const maxRows = Math.max(...sortedWaveKeys.map((w) => waves.get(w).length), 1);
   const svgW = Math.max(640, padX * 2 + sortedWaveKeys.length * boxW + (sortedWaveKeys.length - 1) * colGap);
-  const svgH = Math.max(220, padY + maxRows * boxH + (maxRows - 1) * rowGap + 22);
+  const svgH = Math.max(200, padY + maxRows * boxH + (maxRows - 1) * rowGap + 18);
 
   const pos = new Map();
   sortedWaveKeys.forEach((w, colIdx) => {
@@ -1365,6 +1560,7 @@ function renderDagView() {
   svg.setAttribute("viewBox", `0 0 ${svgW} ${svgH}`);
   svg.setAttribute("width", String(svgW));
   svg.setAttribute("height", String(svgH));
+  svg.style.maxWidth = `${Math.round(svgW * 1.15)}px`;
   svg.innerHTML = parts.join("");
 }
 
@@ -1379,8 +1575,17 @@ function summarizeNode(entry) {
   }
   if (entry.kind === "claim") return r.text || "";
   if (entry.kind === "assumption") return `${r.statement || ""} (flip: ${r.sensitivity_threshold || "n/a"})`;
-  if (entry.kind === "decision") return `${r.recommendation || ""}${r.condition ? ` [if ${r.condition}]` : ""}`;
-  if (entry.kind === "constraint") return `${r.subject || ""}: ${r.rule || ""}`;
+  if (entry.kind === "decision") {
+    const conds = Array.isArray(r.conditional_on)
+      ? r.conditional_on.join(", ")
+      : r.condition || "";
+    return `${r.action || r.recommendation || ""}${conds ? ` [conditional: ${conds}]` : ""}`;
+  }
+  if (entry.kind === "constraint") {
+    const desc = r.description || r.rule || "";
+    const expr = r.expression_py || "";
+    return expr ? `${desc} (${expr})` : desc;
+  }
   return JSON.stringify(r).slice(0, 120);
 }
 
@@ -1512,7 +1717,26 @@ function renderScadgView() {
 function summarizeEvent(evt) {
   const p = evt?.payload || {};
   if (typeof p.error === "string" && p.error) return p.error;
+  if (typeof p.detail === "string" && p.detail) {
+    const prefix = p.mode ? `${p.mode} (${p.workspace_files ?? 0} files) — ` : "";
+    return `${prefix}${p.detail}`;
+  }
+  if (Array.isArray(p.tasks) && p.tasks.length > 0) {
+    const kind = p.decomposable ? "Parallel DAG" : "Unified task";
+    const inv = p.invariants ? `, ${p.invariants} invariants` : "";
+    const why = p.rationale ? ` — ${p.rationale}` : "";
+    return `${kind} (${p.tasks.length}${inv}): ${p.tasks.join(" | ")}${why}`;
+  }
   if (typeof p.phase === "string" && p.phase) return `phase=${p.phase}`;
+  if (typeof p.rework_count === "number" && p.task_id) {
+    return `task=${p.task_id} rework #${p.rework_count} (${p.ticket_count ?? 0} tickets)`;
+  }
+  if (Array.isArray(p.affected_tasks) && p.affected_tasks.length > 0) {
+    return `ATMS invalidated ${p.affected_tasks.join(", ")} (wave ${p.wave ?? 1})`;
+  }
+  if (typeof p.reason === "string" && p.reason && p.task_id) {
+    return `task=${p.task_id}: ${p.reason}`;
+  }
   if (typeof p.task_id === "string" && p.task_id) return `task=${p.task_id} ${p.status || ""}`.trim();
   if (typeof p.node_id === "string" && p.node_id) return `node=@${p.node_id}`;
   if (typeof p.tool === "string" && p.tool) return `tool=${p.tool}`;
@@ -1554,7 +1778,7 @@ function renderCommsView() {
               </span>
               <span>
                 <span class="badge badge-yellow">${escapeHtml(m.intent)}</span>
-                <span class="mono-meta">P${escapeHtml(m.priority ?? 0)} · ${escapeHtml(formatShortTime(m.timestamp))}</span>
+                <span class="mono-meta">P${escapeHtml(m.priority ?? 0)} · ${escapeHtml(formatShortTime(m.created_at || m.timestamp))}</span>
               </span>
             </div>
             <div class="comms-payload">${renderInlineMd(escapeHtml(m.payload || ""), state.nodeIndex)}</div>
@@ -1693,7 +1917,9 @@ function populateCompareSelects() {
       : list
           .map((r) => {
             const gate = state.gateCodeByRun.get(r.run_id) || "--";
-            const label = `[${gate}] ${(r.prompt_preview || r.run_id).slice(0, 56)} (${r.model || ""})`;
+            const rawTitle = (r.prompt_preview || r.run_id).replace(/\s+/g, " ").trim();
+            const shortTitle = rawTitle.length > 52 ? `${rawTitle.slice(0, 51).trimEnd()}…` : rawTitle;
+            const label = `[${gate}] ${shortTitle}${r.model ? ` · ${r.model}` : ""}`;
             return `<option value="${escapeHtml(r.run_id)}">${escapeHtml(label)}</option>`;
           })
           .join("");
@@ -1755,8 +1981,14 @@ async function loadBlindComparison({ freshSeed = true } = {}) {
     return;
   }
 
+  const prevSeed = state.compareData?.seed;
+  state.compareData = null;
+  state.compareRevealed = false;
+  state.compareVote = null;
+  if (state.activeView === "compare") syncCompareHeader();
+
   try {
-    const seedParam = freshSeed ? "random" : String(state.compareData?.seed || "random");
+    const seedParam = freshSeed ? "random" : String(prevSeed || "random");
     const data = await apiJson(
       `/api/compare?team=${encodeURIComponent(teamId)}&baseline=${encodeURIComponent(baseId)}&seed=${encodeURIComponent(seedParam)}`,
     );
@@ -1784,6 +2016,7 @@ function renderBlindComparison() {
   const scoreWrap = $("compare-scorecard");
 
   if (!data) return;
+  syncCompareHeader();
 
   if (!data.prompt_match) {
     warn.innerHTML =
@@ -1913,6 +2146,7 @@ function renderInspector() {
     return;
   }
 
+  const wasRawOpen = Boolean(bodyEl.querySelector(".raw-json-details")?.open);
   const r = entry.raw;
   titleEl.textContent = `Proof Plate · ${entry.kind === "task" ? entry.id : "@" + entry.id}`;
 
@@ -1936,14 +2170,12 @@ function renderInspector() {
         <div class="plate-kv"><span class="plate-kv-label">Metric / Unit</span><span class="plate-kv-val">${escapeHtml(`${r.metric || "--"} ${r.unit ? `(${r.unit})` : ""}`)}</span></div>
       </div>
     `);
-    if (r.computation_code) {
-      blocks.push(`<h3 class="plate-section-title">Sandbox Verification Code</h3><pre class="plate-code">${escapeHtml(r.computation_code)}</pre>`);
-    }
   } else if (entry.kind === "evidence") {
     blocks.push(`
       <div class="plate-kv-grid">
         <div class="plate-kv"><span class="plate-kv-label">Source Type</span><span class="plate-kv-val">${escapeHtml(r.source_type || "EVIDENCE")}</span></div>
-        <div class="plate-kv"><span class="plate-kv-label">Locator</span><span class="plate-kv-val">${escapeHtml(r.locator || "--")}</span></div>
+        <div class="plate-kv"><span class="plate-kv-label">Owner</span><span class="plate-kv-val">${escapeHtml(r.owner_agent || "system")}</span></div>
+        <div class="plate-kv plate-kv-wide"><span class="plate-kv-label">Locator</span><span class="plate-kv-val">${escapeHtml(r.locator || "--")}</span></div>
       </div>
     `);
     if (r.url) {
@@ -1982,30 +2214,82 @@ function renderInspector() {
       <div class="plate-kv"><span class="plate-kv-val">${escapeHtml(r.sensitivity_threshold || "Not specified")}</span></div>
     `);
   } else if (entry.kind === "decision") {
+    const conds = Array.isArray(r.conditional_on)
+      ? r.conditional_on
+      : r.condition
+        ? [r.condition]
+        : [];
     blocks.push(`
-      <h3 class="plate-section-title">Recommendation</h3>
-      <div class="plate-kv"><span class="plate-kv-val" style="font-weight:500;">${escapeHtml(r.recommendation || "")}</span></div>
-      ${r.condition ? `<h3 class="plate-section-title">Condition</h3><div class="plate-kv"><span class="plate-kv-val">${escapeHtml(r.condition)}</span></div>` : ""}
+      <h3 class="plate-section-title">Decision Action</h3>
+      <div class="plate-kv"><span class="plate-kv-val" style="font-weight:500;">${escapeHtml(r.action || r.recommendation || "")}</span></div>
+      ${conds.length > 0 ? `<h3 class="plate-section-title">Conditional On</h3><div class="plate-kv"><span class="plate-kv-val">${escapeHtml(conds.join(", "))}</span></div>` : ""}
     `);
   } else if (entry.kind === "constraint") {
+    const boundKeys = Array.isArray(r.bound_keys) ? r.bound_keys : [];
     blocks.push(`
       <div class="plate-kv-grid">
-        <div class="plate-kv"><span class="plate-kv-label">Subject</span><span class="plate-kv-val">${escapeHtml(r.subject || "--")}</span></div>
-        <div class="plate-kv"><span class="plate-kv-label">Hard Constraint</span><span class="plate-kv-val">${r.is_hard ? "YES" : "NO"}</span></div>
+        <div class="plate-kv"><span class="plate-kv-label">Owner</span><span class="plate-kv-val">${escapeHtml(r.owner_agent || "lead")}</span></div>
+        <div class="plate-kv"><span class="plate-kv-label">Bound Keys</span><span class="plate-kv-val">${escapeHtml(boundKeys.join(", ") || "--")}</span></div>
       </div>
-      <h3 class="plate-section-title">Constraint Rule</h3>
-      <div class="plate-kv"><span class="plate-kv-val" style="font-weight:500;">${escapeHtml(r.rule || "")}</span></div>
+      <h3 class="plate-section-title">Constraint Description</h3>
+      <div class="plate-kv"><span class="plate-kv-val" style="font-weight:500;">${escapeHtml(r.description || r.rule || "")}</span></div>
+      ${r.expression_py ? `<h3 class="plate-section-title">Executable Expression</h3><pre class="plate-code">${escapeHtml(r.expression_py)}</pre>` : ""}
     `);
   } else if (entry.kind === "task") {
+    const taskFailEvt = (state.detail?.events || [])
+      .slice()
+      .reverse()
+      .find((ev) => (ev.type || ev.event_type) === "task_failed" && ev.payload?.task_id === entry.id);
+    const failReason =
+      taskFailEvt?.payload?.reason ||
+      (entry.status === "FAILED"
+        ? (r.rework_count ?? 0) === 0
+          ? "Task never started (0 rework cycles) — likely skipped because the run's time or LLM-call budget ran out before its wave began."
+          : "Task ended in FAILED state before verification completed."
+        : "");
     blocks.push(`
       <div class="plate-kv-grid">
-        <div class="plate-kv"><span class="plate-kv-label">Meta-Skill</span><span class="plate-kv-val">${escapeHtml(r.meta_skill || "--")}</span></div>
+        <div class="plate-kv plate-kv-wide"><span class="plate-kv-label">Meta-Skill</span><span class="plate-kv-val">${escapeHtml(r.meta_skill || "--")}</span></div>
         <div class="plate-kv"><span class="plate-kv-label">Assigned Agent</span><span class="plate-kv-val">${escapeHtml(r.assigned_agent || "--")}</span></div>
         <div class="plate-kv"><span class="plate-kv-label">Rework Cycles</span><span class="plate-kv-val">${escapeHtml(r.rework_count ?? 0)}</span></div>
-        <div class="plate-kv"><span class="plate-kv-label">Depends On</span><span class="plate-kv-val">${escapeHtml((r.depends_on || []).join(", ") || "None")}</span></div>
+        <div class="plate-kv plate-kv-wide"><span class="plate-kv-label">Depends On</span><span class="plate-kv-val">${escapeHtml((r.depends_on || []).join(", ") || "None")}</span></div>
       </div>
+      ${
+        failReason
+          ? `<h3 class="plate-section-title">Failure Reason</h3><div class="plate-kv" style="border-color:var(--sig-fault);"><span class="plate-kv-val" style="font-weight:600;font-size:13px;color:var(--sig-fault);">${escapeHtml(failReason)}</span></div>`
+          : ""
+      }
       <h3 class="plate-section-title">Objective</h3>
       <div class="plate-kv"><span class="plate-kv-val" style="font-weight:500;">${escapeHtml(r.objective || r.title || "")}</span></div>
+    `);
+  }
+
+  const nodeRejections = (state.detail?.snapshot?.rejections || []).filter(
+    (t) => t.target_node_id === entry.id,
+  );
+  if (nodeRejections.length > 0) {
+    blocks.push(`
+      <div>
+        <h3 class="plate-section-title">Gate Rejection Reasons (${nodeRejections.length})</h3>
+        ${nodeRejections
+          .map(
+            (t) => `
+              <div class="plate-kv" style="margin-bottom:6px;border-color:var(--sig-fault);">
+                <span class="plate-kv-label" style="color:var(--sig-fault);">${escapeHtml(t.defect_class || "DEFECT")} · ${escapeHtml(t.auditor_name || "gate")}</span>
+                <span class="plate-kv-val" style="font-weight:500;font-size:13px;">${escapeHtml(t.concrete_evidence || "")}</span>
+              </div>`,
+          )
+          .join("")}
+      </div>
+    `);
+  } else if (entry.kind !== "task" && entry.status === "REJECTED") {
+    blocks.push(`
+      <div>
+        <h3 class="plate-section-title">Rejection Context</h3>
+        <div class="plate-kv" style="border-color:var(--sig-warn);">
+          <span class="plate-kv-val" style="font-weight:500;font-size:13px;">No gate ticket targeted @${escapeHtml(entry.id)} directly — this draft node was rolled back to REJECTED when its owner task entered rework or back-off.</span>
+        </div>
+      </div>
     `);
   }
 
@@ -2074,7 +2358,7 @@ function renderInspector() {
   }
 
   blocks.push(`
-    <details class="raw-json-details">
+    <details class="raw-json-details"${wasRawOpen ? " open" : ""}>
       <summary>
         <span>Inspect Raw Node JSON</span>
         <svg class="ic ic-xs details-chevron" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
@@ -2148,7 +2432,7 @@ function switchView(viewName) {
     if (active) panel.removeAttribute("hidden");
     else panel.setAttribute("hidden", "");
   });
-  if (viewName === "dag") renderDagView();
+  if (state.detail && !isCompare) renderActiveView();
   if (isCompare) {
     populateCompareSelects();
     if (!state.compareData) {
@@ -2392,6 +2676,11 @@ function wireEvents() {
     e.stopPropagation();
     openLaunchDialog(state.detail?.prompt || "");
   });
+  $("btn-delete-run")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    handleDeleteRunClick(state.activeRunId);
+  });
   $("btn-copy-answer")?.addEventListener("click", async () => {
     if (state.detail?.final_answer && navigator.clipboard) {
       await navigator.clipboard.writeText(state.detail.final_answer);
@@ -2407,6 +2696,8 @@ function wireEvents() {
   $("btn-cancel-run")?.addEventListener("click", handleCancelActiveRun);
 
   // Blind A/B controls
+  $("compare-team-select")?.addEventListener("change", () => loadBlindComparison({ freshSeed: true }));
+  $("compare-base-select")?.addEventListener("change", () => loadBlindComparison({ freshSeed: true }));
   $("btn-load-compare")?.addEventListener("click", () => loadBlindComparison({ freshSeed: true }));
   $("btn-compare-shuffle")?.addEventListener("click", () => loadBlindComparison({ freshSeed: true }));
   $("btn-reveal-identities")?.addEventListener("click", () => {
@@ -2416,8 +2707,17 @@ function wireEvents() {
 
   // Delegated clicks across the entire workbench
   document.addEventListener("click", (e) => {
+    const deleteBtn = e.target.closest("[data-delete-run]");
+    if (deleteBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      handleDeleteRunClick(deleteBtn.dataset.deleteRun);
+      return;
+    }
+
     const runBtn = e.target.closest("[data-run-id]");
     if (runBtn) {
+      state.pendingDeleteRunId = null;
       selectRun(runBtn.dataset.runId);
       return;
     }
@@ -2447,19 +2747,41 @@ function wireEvents() {
     if (traceJump) {
       const nid = traceJump.dataset.traceInScadg;
       state.tracedNodeId = nid;
+      if (state.scadgKind !== "all" || state.scadgStatus !== "all" || state.scadgSearch.trim()) {
+        state.scadgKind = "all";
+        state.scadgStatus = "all";
+        state.scadgSearch = "";
+        if ($("scadg-kind-filter")) $("scadg-kind-filter").value = "all";
+        if ($("scadg-status-filter")) $("scadg-status-filter").value = "all";
+        if ($("scadg-search")) $("scadg-search").value = "";
+      }
       switchView("scadg");
-      renderScadgView();
       closeAllDrawers();
+      const { upstream, downstream } = computeTraceSets(nid);
+      showToast(
+        `Tracing @${nid}: ${upstream.size} upstream · ${downstream.size} downstream`,
+      );
+      requestAnimationFrame(() => {
+        const card = [...document.querySelectorAll("#scadg-lanes .scadg-node-btn")].find(
+          (el) => el.dataset.scadgId === nid,
+        );
+        if (card) {
+          card.scrollIntoView({ behavior: "smooth", block: "center" });
+          card.classList.remove("is-trace-pulse");
+          void card.offsetWidth;
+          card.classList.add("is-trace-pulse");
+        }
+      });
       return;
     }
 
     const jumpNode = e.target.closest("[data-jump-node]");
     if (jumpNode) {
       const nid = jumpNode.dataset.jumpNode;
+      const targetEntry = state.nodeIndex.get(nid);
       state.tracedNodeId = nid;
       inspectNode(nid, { openMobileDrawer: false });
-      switchView("scadg");
-      renderScadgView();
+      switchView(targetEntry?.kind === "task" ? "dag" : "scadg");
       return;
     }
 
@@ -2475,7 +2797,6 @@ function wireEvents() {
       const pid = jumpPatch.dataset.jumpPatch;
       state.highlightedPatchId = pid;
       switchView("rework");
-      renderReworkView();
       closeAllDrawers();
       requestAnimationFrame(() => {
         document.getElementById(`diff-card-${pid}`)?.scrollIntoView({ behavior: "smooth", block: "start" });

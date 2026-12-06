@@ -17,6 +17,8 @@ from chain_of_command.agents.det_gate import ExtractedQuantity, NumericMatcher
 from chain_of_command.contracts import LLMClientProtocol, RunStoreProtocol
 from chain_of_command.graph.models import ComparisonReport, ProseAuditMetrics
 from chain_of_command.observatory._shared import (
+    ASSUMPTION_MARKER_RE,
+    GAP_MARKER_RE,
     extract_verified_evidence_texts,
     read_final_answer,
     read_store_events,
@@ -24,22 +26,8 @@ from chain_of_command.observatory._shared import (
     scrub_blind_output,
 )
 
-_ASSUMPTION_MARKER_RE = re.compile(
-    r"(?:\[(?:EXPLICIT_)?ASSUMPTION\]|\[CONDITIONAL(?:_BRANCH)?\]|"
-    r"\b(?:explicit\s+assumption|assumed|assuming|assumption\s*:|"
-    r"sensitivity\s+threshold|decision\s+flips?\s+(?:at|above|below|if)|"
-    r"conditional\s+on)\b)",
-    re.IGNORECASE,
-)
-
-_GAP_MARKER_RE = re.compile(
-    r"(?:\[KNOWLEDGE_GAP\]|"
-    r"\b(?:knowledge\s+gap|missing\s+(?:fact|data|information)|"
-    r"cannot\s+(?:be\s+)?verif(?:y|ied)|insufficient\s+(?:data|evidence)|"
-    r"requires\s+(?:primary[- ]source\s+)?verification|"
-    r"not\s+(?:provided|specified)\s+in\s+(?:the\s+)?(?:prompt|files|evidence)|"
-    r"unverifiable|open\s+question)\b)",
-    re.IGNORECASE,
+_CURRENCY_UNITS: frozenset[str] = frozenset(
+    {"USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "INR"}
 )
 
 
@@ -98,12 +86,6 @@ def extract_run_artifacts(
         applied_patches_count=applied_patches_count,
     )
     return prompt, final_answer, evidence_texts, base_metrics
-
-
-def load_run_final_answer(run_id: str, store: RunStoreProtocol) -> str:
-    """Return the persisted final answer prose for `run_id`, or empty string if unavailable."""
-    _prompt, final_answer, _ev, _meta = extract_run_artifacts(run_id, store)
-    return final_answer
 
 
 def _parse_judge_payload(
@@ -175,6 +157,12 @@ class SymmetricComparator:
                 self._matcher.values_match(
                     qty, bq.normalized_value, bq.normalized_unit, bq.raw_text
                 )
+                or (
+                    bool(bq.unit)
+                    and bq.normalized_unit not in _CURRENCY_UNITS
+                    and bq.value != bq.normalized_value
+                    and self._matcher.values_match(qty, bq.value, bq.unit, bq.raw_text)
+                )
                 for bq in backed_qtys
             ):
                 continue
@@ -183,8 +171,8 @@ class SymmetricComparator:
         out_urls = self._matcher.extract_urls(output_text)
         unverified_urls_count = sum(1 for url in out_urls if url not in allowed_urls)
 
-        assumption_markers = len(_ASSUMPTION_MARKER_RE.findall(output_text))
-        gap_markers = len(_GAP_MARKER_RE.findall(output_text))
+        assumption_markers = len(ASSUMPTION_MARKER_RE.findall(output_text))
+        gap_markers = len(GAP_MARKER_RE.findall(output_text))
 
         return ProseAuditMetrics(
             run_id=run_id,
@@ -408,5 +396,4 @@ class SymmetricComparator:
 __all__ = [
     "SymmetricComparator",
     "extract_run_artifacts",
-    "load_run_final_answer",
 ]

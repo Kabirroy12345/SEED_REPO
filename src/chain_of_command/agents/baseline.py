@@ -55,6 +55,32 @@ _BASELINE_SYSTEM_PROMPT = (
 )
 
 
+_ALLOWED_TOOLS: frozenset[str] = frozenset(
+    {
+        "python_sandbox",
+        "list_files",
+        "read_file",
+        "search_files",
+        "stage_file_edit",
+        "web_search",
+        "web_fetch",
+    }
+)
+
+
+def _looks_like_unparsed_tool_call(text: str) -> bool:
+    """Detect raw tool-call JSON emitted by an LLM when JSON parsing fails."""
+    s = text.strip()
+    if s.startswith("```"):
+        lines = s.splitlines()
+        body = lines[1:-1] if len(lines) > 2 and lines[-1].strip().startswith("```") else lines[1:]
+        s = "\n".join(body).strip()
+    if not s.startswith("{"):
+        return False
+    head = s[:120]
+    return '"tool"' in head or '"tool_calls"' in head or '"args"' in head
+
+
 class SingleAgentBaseline:
     """Unhandicapped single-agent ReAct baseline sharing identical model & tool capabilities."""
 
@@ -156,12 +182,36 @@ class SingleAgentBaseline:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            raw_name = item.get("tool") or item.get("name") or item.get("function")
-            if isinstance(raw_name, str) and raw_name.strip():
-                raw_args = item.get("args") or item.get("arguments") or item.get("input") or {}
-                calls.append(
-                    (raw_name.strip(), dict(raw_args) if isinstance(raw_args, dict) else {})
-                )
+            fn_obj = item.get("function") if isinstance(item.get("function"), dict) else None
+            raw_name = (
+                fn_obj.get("name")
+                if fn_obj is not None
+                else (item.get("tool") or item.get("name") or item.get("function"))
+            )
+            if not isinstance(raw_name, str):
+                continue
+            tool_name = raw_name.strip()
+            if tool_name not in _ALLOWED_TOOLS:
+                continue
+            if fn_obj is not None:
+                raw_args = fn_obj.get("arguments", fn_obj.get("args"))
+            elif "args" in item:
+                raw_args = item.get("args")
+            elif "arguments" in item:
+                raw_args = item.get("arguments")
+            else:
+                raw_args = item.get("input")
+            parsed_args: dict[str, Any] = {}
+            if isinstance(raw_args, dict):
+                parsed_args = dict(raw_args)
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    loaded = json.loads(raw_args)
+                    if isinstance(loaded, dict):
+                        parsed_args = loaded
+                except json.JSONDecodeError:
+                    parsed_args = {}
+            calls.append((tool_name, parsed_args))
         return calls
 
     async def run(
@@ -340,8 +390,27 @@ class SingleAgentBaseline:
                     final_answer = str(payload["final_answer"]).strip()
                 else:
                     final_answer = (resp.text or parsed.reasoning).strip()
-                if not final_answer and empty_retries < 2 and self._max_turns > 1:
+                if (
+                    payload is None
+                    and empty_retries < 2
+                    and (turn + 1) < self._max_turns
+                    and _looks_like_unparsed_tool_call(final_answer)
+                ):
                     empty_retries += 1
+                    turn += 1
+                    messages.append({"role": "assistant", "content": final_answer})
+                    retry_hint = (
+                        "Your previous message looked like malformed JSON for a tool call. "
+                        'Return valid JSON with escaped newlines ({"tool": "...", "args": {...}}) '
+                        'or provide your complete final answer in prose or {"final_answer": "..."}.'
+                        if tools_allowed
+                        else "Do not emit raw tool-call JSON here; provide your complete final answer in prose."
+                    )
+                    messages.append({"role": "user", "content": retry_hint})
+                    continue
+                if not final_answer and empty_retries < 2 and (turn + 1) < self._max_turns:
+                    empty_retries += 1
+                    turn += 1
                     messages.append(
                         {
                             "role": "user",

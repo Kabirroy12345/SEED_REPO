@@ -90,7 +90,7 @@ _PROFILE_TABLE: dict[ProfileName, ProfileSettings] = {
         enable_voting=False,
         evse_top_k=3,
         max_llm_calls=28,
-        time_budget_sec=180,
+        time_budget_sec=300,
         sandbox_rss_limit_mb=256,
         sandbox_vmem_limit_mb=1536,
         enable_query_peer=False,
@@ -120,7 +120,7 @@ _PROFILE_TABLE: dict[ProfileName, ProfileSettings] = {
         enable_voting=False,
         evse_top_k=8,
         max_llm_calls=80,
-        time_budget_sec=300,
+        time_budget_sec=720,
         sandbox_rss_limit_mb=512,
         sandbox_vmem_limit_mb=2048,
         enable_query_peer=True,
@@ -271,19 +271,24 @@ def resolve_config(
         str(env_map.get("OLLAMA_HOST") or "").strip() if inferred_provider == "ollama" else ""
     )
     env_model = str(env_map.get("COC_LLM_MODEL") or "").strip()
+    env_profile = str(env_map.get("COC_PROFILE") or "").strip() or None
+    env_ws_root = str(env_map.get("COC_WORKSPACE_ROOT") or "").strip() or None
+    env_data_dir = str(env_map.get("COC_DATA_DIR") or "").strip() or None
+    env_web_provider = str(env_map.get("COC_WEB_SEARCH_PROVIDER") or "").strip() or "duckduckgo"
 
     merged: dict[str, Any] = {
         "provider": inferred_provider,
         "model": env_model or None,
         "base_url": env_base_url or None,
         "api_key": None,
-        "profile": env_map.get("COC_PROFILE"),
+        "profile": env_profile,
         "enable_web_search": _parse_bool(env_map.get("COC_ENABLE_WEB_SEARCH")),
-        "web_search_provider": env_map.get("COC_WEB_SEARCH_PROVIDER") or "duckduckgo",
-        "workspace_root": env_map.get("COC_WORKSPACE_ROOT"),
-        "data_dir": env_map.get("COC_DATA_DIR") or ".coc",
+        "web_search_provider": env_web_provider,
+        "workspace_root": env_ws_root,
+        "data_dir": env_data_dir,
     }
 
+    allow_env_api_key = True
     for layer in (stored, tool_args, request_meta):
         norm = _normalize_layer(layer)
         # Clear provider-scoped fields when a higher layer switches provider without supplying them.
@@ -292,12 +297,18 @@ def resolve_config(
             and str(norm["provider"]).strip().lower() != str(merged["provider"]).strip().lower()
         ):
             for scoped_key in ("api_key", "base_url", "model"):
-                if scoped_key not in norm:
-                    merged[scoped_key] = None
+                merged[scoped_key] = None
+            allow_env_api_key = True
+        if "base_url" in norm:
+            prev_url = str(merged.get("base_url") or "").strip().rstrip("/")
+            next_url = str(norm["base_url"]).strip().rstrip("/")
+            if next_url != prev_url and "api_key" not in norm:
+                merged["api_key"] = None
+                allow_env_api_key = False
         merged.update(norm)
 
     final_provider = str(merged["provider"]).strip().lower()
-    if merged.get("api_key") is None:
+    if merged.get("api_key") is None and allow_env_api_key:
         merged["api_key"] = _pick_env_api_key(
             env_map,
             final_provider,

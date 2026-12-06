@@ -149,11 +149,23 @@ class LLMClient:
         thinking_mode: ThinkingMode = "default",
     ) -> tuple[LLMResponse, ParsedOutput]:
         """Run a reasoning turn, then trigger one cheap think-off JSON repair call only if needed."""
-        resp = await self.complete(
-            messages,
-            max_tokens=max_tokens,
-            thinking_mode=thinking_mode,
-        )
+        is_nim = "integrate.api.nvidia.com" in self._base_url().lower()
+        if is_nim:
+            resp = await self._complete_raw(
+                messages,
+                temperature=0.2,
+                max_tokens=max_tokens,
+                expect_logprobs=False,
+                thinking_mode=thinking_mode,
+                thinking_budget=None,
+                json_mode=True,
+            )
+        else:
+            resp = await self.complete(
+                messages,
+                max_tokens=max_tokens,
+                thinking_mode=thinking_mode,
+            )
         parsed = extract_thought_and_payload(resp)
         if parsed.payload is not None:
             return resp, parsed
@@ -170,11 +182,12 @@ class LLMClient:
                 ),
             },
         ]
-        repair_max_tokens = (
-            min(max(max_tokens, 3072), 4096)
-            if not resp.text.strip() and resp.finish_reason == "length"
-            else min(512, max_tokens)
-        )
+        if (resp.finish_reason or "").lower() in {"length", "max_tokens"}:
+            repair_max_tokens = min(max(max_tokens, 3072), 4096)
+        elif len(resp.text) > 400 or resp.output_tokens >= 400 or max_tokens >= 2048:
+            repair_max_tokens = min(max(max_tokens, 2048), 4096)
+        else:
+            repair_max_tokens = min(512, max_tokens)
         repair_resp = await self._complete_raw(
             repair_messages,
             temperature=0.0,
@@ -251,6 +264,7 @@ class LLMClient:
                 max_tokens=max_tokens,
                 expect_logprobs=expect_logprobs,
                 thinking_mode=thinking_mode,
+                thinking_budget=thinking_budget,
                 json_mode=json_mode,
             )
             parser = self._parse_openai_compat_response
@@ -305,6 +319,7 @@ class LLMClient:
         max_tokens: int,
         expect_logprobs: bool,
         thinking_mode: ThinkingMode,
+        thinking_budget: int | None = None,
         json_mode: bool,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         base = self._base_url()
@@ -331,11 +346,19 @@ class LLMClient:
             payload["logprobs"] = True
             payload["top_logprobs"] = 5
 
-        if thinking_mode == "off" and (
-            self.endpoint.provider in {"vllm", "sglang"}
-            or "integrate.api.nvidia.com" in base.lower()
-        ):
+        is_nim = "integrate.api.nvidia.com" in base.lower()
+        if thinking_mode == "off" and (self.endpoint.provider in {"vllm", "sglang"} or is_nim):
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+        elif is_nim:
+            budget = (
+                thinking_budget
+                if thinking_budget is not None
+                else (256 if thinking_mode == "low" else 512)
+            )
+            payload["chat_template_kwargs"] = {
+                "enable_thinking": True,
+                "reasoning_budget": max(64, int(budget)),
+            }
 
         if json_mode:
             payload["response_format"] = {"type": "json_object"}

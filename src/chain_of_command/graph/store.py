@@ -78,6 +78,7 @@ class RunStore:
         self._lock = threading.RLock()
         self._sub_lock = threading.Lock()
         self._snapshot_cache: OrderedDict[str, GraphSnapshot] = OrderedDict()
+        self._deleted_runs: set[str] = set()
         self._subscribers: dict[
             str, list[tuple[asyncio.AbstractEventLoop | None, asyncio.Queue[dict[str, Any]]]]
         ] = defaultdict(list)
@@ -89,9 +90,9 @@ class RunStore:
         )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
-            self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA cache_size=-16000;")
             self._conn.executescript(_SCHEMA_SQL)
@@ -100,6 +101,7 @@ class RunStore:
         """Close the SQLite connection and clear cached state."""
         with self._lock:
             self._snapshot_cache.clear()
+            self._deleted_runs.clear()
             self._conn.close()
         with self._sub_lock:
             self._subscribers.clear()
@@ -117,7 +119,7 @@ class RunStore:
                 result = fn(self._conn)
                 self._conn.execute("COMMIT;")
                 return result
-            except Exception:
+            except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK;")
                 raise
@@ -136,28 +138,33 @@ class RunStore:
                 (status.run_id, status.run_type, status.state, prompt, status_json, now, now),
             )
 
-        self._run_write(_op)
+        with self._lock:
+            self._run_write(_op)
+            self._deleted_runs.discard(status.run_id)
 
     def update_run_status(self, status: RunStatus) -> None:
         """Update run status metadata cleanly in SQLite."""
-        now = _now_iso()
-        status_json = status.model_dump_json()
+        with self._lock:
+            if status.run_id in self._deleted_runs:
+                return
+            now = _now_iso()
+            status_json = status.model_dump_json()
 
-        def _op(conn: sqlite3.Connection) -> None:
-            conn.execute(
-                """
-                INSERT INTO runs (run_id, run_type, state, prompt, status_json, created_at, updated_at)
-                VALUES (?, ?, ?, '', ?, ?, ?)
-                ON CONFLICT(run_id) DO UPDATE SET
-                    run_type = excluded.run_type,
-                    state = excluded.state,
-                    status_json = excluded.status_json,
-                    updated_at = excluded.updated_at
-                """,
-                (status.run_id, status.run_type, status.state, status_json, now, now),
-            )
+            def _op(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    """
+                    INSERT INTO runs (run_id, run_type, state, prompt, status_json, created_at, updated_at)
+                    VALUES (?, ?, ?, '', ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        run_type = excluded.run_type,
+                        state = excluded.state,
+                        status_json = excluded.status_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (status.run_id, status.run_type, status.state, status_json, now, now),
+                )
 
-        self._run_write(_op)
+            self._run_write(_op)
 
     def get_run_status(self, run_id: str) -> RunStatus | None:
         """Return stored `RunStatus` for `run_id`, or `None` if not found."""
@@ -185,6 +192,15 @@ class RunStore:
                 (limit,),
             ).fetchall()
         return [RunStatus.model_validate_json(r["status_json"]) for r in rows]
+
+    def list_runs_with_prompts(self, limit: int = 100) -> list[tuple[RunStatus, str]]:
+        """Return most recent `(RunStatus, prompt)` pairs in a single query."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status_json, prompt FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [(RunStatus.model_validate_json(r["status_json"]), str(r["prompt"])) for r in rows]
 
     def append_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> None:
         """Append an immutable run event to SQLite and broadcast thread-safely to SSE queues."""
@@ -222,25 +238,33 @@ class RunStore:
         now = _now_iso()
         snap_json = snapshot.model_dump_json()
 
-        def _op(conn: sqlite3.Connection) -> None:
-            conn.execute(
-                """
-                INSERT INTO snapshots (run_id, version, snapshot_json, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(run_id) DO UPDATE SET
-                    version = excluded.version,
-                    snapshot_json = excluded.snapshot_json,
-                    updated_at = excluded.updated_at
-                """,
-                (snapshot.run_id, snapshot.version, snap_json, now),
-            )
-
-        self._run_write(_op)
         with self._lock:
-            self._snapshot_cache[snapshot.run_id] = snapshot.model_copy(deep=True)
-            self._snapshot_cache.move_to_end(snapshot.run_id)
-            while len(self._snapshot_cache) > self._max_cached:
-                self._snapshot_cache.popitem(last=False)
+            if snapshot.run_id in self._deleted_runs:
+                return
+            existing = self._snapshot_cache.get(snapshot.run_id)
+            if existing is not None and existing.version > snapshot.version:
+                return
+
+            def _op(conn: sqlite3.Connection) -> bool:
+                cur = conn.execute(
+                    """
+                    INSERT INTO snapshots (run_id, version, snapshot_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        version = excluded.version,
+                        snapshot_json = excluded.snapshot_json,
+                        updated_at = excluded.updated_at
+                    WHERE excluded.version >= snapshots.version
+                    """,
+                    (snapshot.run_id, snapshot.version, snap_json, now),
+                )
+                return cur.rowcount > 0
+
+            if self._run_write(_op):
+                self._snapshot_cache[snapshot.run_id] = snapshot.model_copy(deep=True)
+                self._snapshot_cache.move_to_end(snapshot.run_id)
+                while len(self._snapshot_cache) > self._max_cached:
+                    self._snapshot_cache.popitem(last=False)
 
     def load_graph_snapshot(self, run_id: str) -> GraphSnapshot | None:
         """Load `GraphSnapshot` from bounded cache or SQLite."""
@@ -252,19 +276,14 @@ class RunStore:
             row = self._conn.execute(
                 "SELECT snapshot_json FROM snapshots WHERE run_id = ?", (run_id,)
             ).fetchone()
-        if row is None:
-            return None
-        loaded = GraphSnapshot.model_validate_json(row["snapshot_json"])
-        with self._lock:
-            existing = self._snapshot_cache.get(run_id)
-            if existing is not None and existing.version >= loaded.version:
-                self._snapshot_cache.move_to_end(run_id)
-                return existing.model_copy(deep=True)
+            if row is None:
+                return None
+            loaded = GraphSnapshot.model_validate_json(row["snapshot_json"])
             self._snapshot_cache[run_id] = loaded.model_copy(deep=True)
             self._snapshot_cache.move_to_end(run_id)
             while len(self._snapshot_cache) > self._max_cached:
                 self._snapshot_cache.popitem(last=False)
-        return loaded
+            return loaded
 
     def save_message(self, envelope: PeerEnvelope) -> None:
         """Persist an actor `PeerEnvelope` message to SQLite."""
@@ -356,6 +375,23 @@ class RunStore:
             self._snapshot_cache.pop(run_id, None)
         with self._sub_lock:
             self._subscribers.pop(run_id, None)
+
+    def delete_run(self, run_id: str) -> bool:
+        """Delete a recorded run and all associated snapshots, events, messages, and backups."""
+        with self._lock:
+
+            def _op(conn: sqlite3.Connection) -> bool:
+                for table in ("patch_backups", "messages", "events", "snapshots"):
+                    conn.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
+                cur = conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+                return cur.rowcount > 0
+
+            deleted = self._run_write(_op)
+            self._deleted_runs.add(run_id)
+            self._snapshot_cache.pop(run_id, None)
+        with self._sub_lock:
+            self._subscribers.pop(run_id, None)
+        return deleted
 
     def _broadcast(self, run_id: str, event: dict[str, Any]) -> None:
         with self._sub_lock:

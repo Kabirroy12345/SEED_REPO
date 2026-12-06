@@ -24,28 +24,133 @@ from chain_of_command.graph.models import (
 )
 
 AGENT_LEAK_SCRUB_RE = re.compile(
-    r"\b(?:spec|specialist|worker)[_\-\s]?\d+\b|\[REDACTED_OWNER\]",
+    r"\b(?:spec|specialist|worker|agent)[_\-\s]?\d+\b|\[REDACTED_OWNER\]",
     re.IGNORECASE,
 )
 _SCADG_REF_SCRUB_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:\[\s*)?@[PEFACDK](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*)(?:\s*\])?",
 )
+_SCADG_BARE_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:\[\s*)?(?:E_(?:sbx|file|web|fetch)_[A-Za-z0-9_]+|[FCADK]_[A-Za-z0-9_]+)(?:\s*\])?(?![A-Za-z0-9_])",
+)
 _INTERNAL_STAGE_TAG_RE = re.compile(
-    r"(?:#\s*)?\[(?:COMPUTED|PROMPT_FACT|EVIDENCE|DERIVED|SCADG)\]",
+    r"(?:#\s*)?\[(?:COMPUTED|PROMPT_FACT|EVIDENCE|DERIVED|SCADG|"
+    r"SOURCE_VERIFIED|PARAMETRIC_VERIFIED|PARAMETRIC_PROPOSED|"
+    r"CONDITIONAL_BRANCH|CONDITIONAL_ON(?:\s+[^\]]*|\s*)?)\]",
     re.IGNORECASE,
 )
+
+ASSUMPTION_MARKER_RE = re.compile(
+    r"(?:\[(?:EXPLICIT_)?ASSUMPTION\]|\[CONDITIONAL(?:_BRANCH)?\]|"
+    r"\b(?:explicit\s+assumption|assumed|assuming|assumption\s*:|"
+    r"sensitivity\s+threshold|decision\s+flips?\s+(?:at|above|below|if)|"
+    r"conditional\s+on)\b)",
+    re.IGNORECASE,
+)
+
+GAP_MARKER_RE = re.compile(
+    r"(?:\[KNOWLEDGE_GAP\]|"
+    r"\b(?:knowledge\s+gap|missing\s+(?:fact|data|information)|"
+    r"cannot\s+(?:be\s+)?verif(?:y|ied)|insufficient\s+(?:data|evidence)|"
+    r"requires\s+(?:primary[- ]source\s+)?verification|"
+    r"not\s+(?:provided|specified)\s+in\s+(?:the\s+)?(?:prompt|files|evidence)|"
+    r"unverifiable|open\s+question)\b)",
+    re.IGNORECASE,
+)
+
+
+_INTERNAL_LEAK_EXTRA_RE = re.compile(
+    r"\bGLOBAL_INVARIANTS?\b|@?A_backoff_[A-Za-z0-9_]+\b|\bE_(?:sbx|file|web|fetch|prompt)_[A-Za-z0-9_]+\b"
+)
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*\|?)?\s*$")
+_EMPTY_COL_HEADER_RE = re.compile(
+    r"\b(?:source|sources|ref|refs|reference|references|citation|citations|"
+    r"evidence|scadg|node|nodes|id|ids|provenance)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_md_row(line: str) -> list[str]:
+    trimmed = line.strip()
+    if trimmed.startswith("|"):
+        trimmed = trimmed[1:]
+    if trimmed.endswith("|"):
+        trimmed = trimmed[:-1]
+    return [cell.strip() for cell in trimmed.split("|")]
+
+
+def _drop_empty_markdown_table_columns(text: str) -> str:
+    """Remove Markdown table columns left completely empty after citation scrubbing."""
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        if i + 1 < n and "|" in lines[i] and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            header = _split_md_row(lines[i])
+            sep = _split_md_row(lines[i + 1])
+            ncol = len(header)
+            if ncol >= 2 and len(sep) == ncol:
+                j = i + 2
+                body: list[list[str]] = []
+                valid = True
+                while j < n and "|" in lines[j] and lines[j].strip():
+                    row = _split_md_row(lines[j])
+                    if len(row) != ncol:
+                        valid = False
+                        break
+                    body.append(row)
+                    j += 1
+                if valid and body:
+                    empty_cols = {
+                        c
+                        for c in range(ncol)
+                        if all(re.fullmatch(r"[\s,;:]*", row[c]) for row in body)
+                    }
+                    kept = [
+                        c
+                        for c in range(ncol)
+                        if c not in empty_cols
+                        or (
+                            len(empty_cols) >= ncol - 1
+                            and not _EMPTY_COL_HEADER_RE.search(header[c])
+                        )
+                    ]
+                    if 1 <= len(kept) < ncol:
+                        out.append("| " + " | ".join(header[c] for c in kept) + " |")
+                        out.append("| " + " | ".join(sep[c] for c in kept) + " |")
+                        for row in body:
+                            out.append("| " + " | ".join(row[c] for c in kept) + " |")
+                        i = j
+                        continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out)
 
 
 def scrub_blind_output(text: str) -> str:
     """Strip internal worker/specialist identifiers & SCADG citations without altering prose numbers."""
     cleaned = AGENT_LEAK_SCRUB_RE.sub("", text)
-    cleaned = _SCADG_REF_SCRUB_RE.sub("", cleaned)
     cleaned = _INTERNAL_STAGE_TAG_RE.sub("", cleaned)
-    # Remove empty parenthetical/bracket remnants left after stripping inline @node citations.
-    cleaned = re.sub(r"\(\s*(?:[,;]\s*)*\)", "", cleaned)
-    cleaned = re.sub(r"\[\s*(?:[,;]\s*)*\]", "", cleaned)
+    cleaned = _SCADG_REF_SCRUB_RE.sub("", cleaned)
+    cleaned = _SCADG_BARE_ID_RE.sub("", cleaned)
+    cleaned = _INTERNAL_LEAK_EXTRA_RE.sub("", cleaned)
+    # Remove empty parenthetical/bracket remnants, dangling prepositions, and orphaned punctuation.
+    cleaned = re.sub(
+        r"\(\s*(?:via|per|from|see|citing|based on|satisfying|grounded in|ref\.?)?\s*[,;:\.]*\s*\)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\[\s*(?:[,;:]\s*)*\]", "", cleaned)
+    cleaned = re.sub(r"\([ \t]*[,;]+[ \t]*", "(", cleaned)
+    cleaned = re.sub(r"[ \t]*[,;]+[ \t]*\)", ")", cleaned)
+    cleaned = re.sub(r"(?<=\|)[ \t]*[,;:]+[ \t]*(?=\|)", "", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"([,;])(?:[ \t]*[,;])+", r"\1", cleaned)
+    cleaned = re.sub(r"[,;]+[ \t]*([.;:!?])", r"\1", cleaned)
+    cleaned = _drop_empty_markdown_table_columns(cleaned)
     return cleaned.strip()
 
 
@@ -348,25 +453,110 @@ _WORD_TENS: dict[str, int] = {
 _UNIVERSAL_UNIT_PAIRS: tuple[tuple[float, frozenset[str]], ...] = (
     (
         60.0,
-        frozenset({"s", "sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes"}),
+        frozenset(
+            {
+                "s",
+                "sec",
+                "secs",
+                "second",
+                "seconds",
+                "min",
+                "mins",
+                "minute",
+                "minutes",
+                "s/min",
+                "sec/min",
+                "seconds/min",
+                "seconds/minute",
+                "min/h",
+                "min/hr",
+                "mins/hr",
+                "minutes/hr",
+                "minutes/hour",
+            }
+        ),
     ),
-    (24.0, frozenset({"h", "hr", "hrs", "hour", "hours"})),
-    (7.0, frozenset({"d", "day", "days"})),
-    (365.0, frozenset({"d", "day", "days"})),
-    (366.0, frozenset({"d", "day", "days"})),
-    (365.25, frozenset({"d", "day", "days"})),
-    (52.0, frozenset({"wk", "wks", "week", "weeks"})),
-    (12.0, frozenset({"mo", "mos", "month", "months"})),
-    (8760.0, frozenset({"h", "hr", "hrs", "hour", "hours"})),
-    (86400.0, frozenset({"s", "sec", "secs", "second", "seconds"})),
-    (3600.0, frozenset({"s", "sec", "secs", "second", "seconds"})),
-    (1024.0, frozenset({"b", "byte", "bytes", "kb", "mb", "gb"})),
-    (8.0, frozenset({"bit", "bits"})),
+    (
+        24.0,
+        frozenset(
+            {"h", "hr", "hrs", "hour", "hours", "h/d", "hr/d", "hr/day", "hrs/day", "hours/day"}
+        ),
+    ),
+    (7.0, frozenset({"d", "day", "days", "d/wk", "day/wk", "days/week"})),
+    (365.0, frozenset({"d", "day", "days", "days/yr", "days/year"})),
+    (366.0, frozenset({"d", "day", "days", "days/yr", "days/year"})),
+    (365.25, frozenset({"d", "day", "days", "days/yr", "days/year"})),
+    (52.0, frozenset({"wk", "wks", "week", "weeks", "wk/yr", "wks/yr", "weeks/year"})),
+    (12.0, frozenset({"mo", "mos", "month", "months", "mo/yr", "mos/yr", "months/year"})),
+    (8760.0, frozenset({"h", "hr", "hrs", "hour", "hours", "hr/yr", "hrs/yr", "hours/year"})),
+    (
+        86400.0,
+        frozenset(
+            {
+                "s",
+                "sec",
+                "secs",
+                "second",
+                "seconds",
+                "s/d",
+                "s/day",
+                "sec/day",
+                "secs/day",
+                "seconds/day",
+            }
+        ),
+    ),
+    (
+        3600.0,
+        frozenset(
+            {
+                "s",
+                "sec",
+                "secs",
+                "second",
+                "seconds",
+                "s/h",
+                "s/hr",
+                "sec/hr",
+                "secs/hr",
+                "seconds/hour",
+            }
+        ),
+    ),
+    (
+        1024.0,
+        frozenset(
+            {
+                "b",
+                "byte",
+                "bytes",
+                "kb",
+                "mb",
+                "gb",
+                "kib",
+                "mib",
+                "gib",
+                "bytes/kb",
+                "bytes/kib",
+                "kb/mb",
+                "kib/mib",
+                "mb/gb",
+                "mib/gib",
+            }
+        ),
+    ),
+    (1_048_576.0, frozenset({"b", "byte", "bytes", "mb", "mib", "bytes/mb", "bytes/mib"})),
+    (1_073_741_824.0, frozenset({"b", "byte", "bytes", "gb", "gib", "bytes/gb", "bytes/gib"})),
+    (8.0, frozenset({"bit", "bits", "bits/byte"})),
     (360.0, frozenset({"deg", "degree", "degrees", "°"})),
     (180.0, frozenset({"deg", "degree", "degrees", "°"})),
     (90.0, frozenset({"deg", "degree", "degrees", "°"})),
     (273.15, frozenset({"k", "kelvin"})),
     (9.80665, frozenset({"m/s2", "m/s^2"})),
+)
+
+_UNAMBIGUOUS_BARE_SCALES: frozenset[float] = frozenset(
+    {1024.0, 1_048_576.0, 1_073_741_824.0, 3600.0, 86400.0, 8760.0}
 )
 
 _APPROX_PREFIX_RE = r"(?:(?:~|≈|approx\.?\s*|approximately\s+|roughly\s+|about\s+|around\s+))?"
@@ -378,10 +568,10 @@ _RATIO_RE = re.compile(
 )
 _CURRENCY_NUM_RE = re.compile(
     _APPROX_PREFIX_RE
-    + r"(?:(?<![A-Za-z\d])(?P<neg>-)[ \t]*)?"
+    + r"(?:(?<![A-Za-z\d])(?P<neg>-))?"
     + r"(?:(?P<sym>[\$€£¥])[ \t]*|(?P<code>USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)[ \t]+)"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|[KMBT]\b))?",
+    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|mm|mn|bn|tn|[KMBT])\b)?",
     re.IGNORECASE,
 )
 _NUM_UNIT_RE = re.compile(
@@ -392,13 +582,19 @@ _NUM_UNIT_RE = re.compile(
     + r"(?:"
     + r"[ \t]*(?P<pct>%|percent\b|pct\b)"
     + r"|[ \t]*(?P<scale>thousand|million|billion|trillion)\b"
+    + r"|(?P<unit_tight>(?:ms|sec|secs|min|mins|hr|hrs|kg|mg|ml|"
+    + r"gb|mb|kb|tb|gib|mib|kib|tib|bytes?|bits?|mw|kw|bps|rps|qps|"
+    + r"hz|khz|mhz|ghz|deg|degrees?|x)"
+    + r"(?:/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h|"
+    + r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|requests?|query|queries))?)\b"
     + r"|(?P<short_scale>[KMBT])\b"
     + r"|[ \t\-]+(?P<unit>(?:USD|EUR|GBP|JPY|ms|sec|secs|second|seconds|min|mins|minute|minutes|"
     + r"hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years|"
-    + r"kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|bytes?|bits?|(?:database[ \t]+)?pages?(?:/tx)?|mw|kw|w|bps|rps|qps|deg|degrees?|°)"
+    + r"kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|tib|bytes?|bits?|(?:database[ \t]+)?pages?(?:/tx)?|"
+    + r"mw|kw|w|bps|basis[ \t]+points?|percentage[ \t]+points?|rps|qps|hz|khz|mhz|ghz|deg|degrees?|°)"
     + r"(?:/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h|"
-    + r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|query|queries))?"
-    + r"|(?:(?:write|read)[ \t]+)?(?:transactions?|reqs?|ops?|tx|queries)/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h))\b"
+    + r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|requests?|query|queries))?"
+    + r"|(?:(?:write|read)[ \t]+)?(?:transactions?|requests?|reqs?|ops?|tx|queries)/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h))\b"
     + r")",
     re.IGNORECASE,
 )
@@ -417,23 +613,42 @@ _WORD_QUANTITY_RE = re.compile(
 )
 _STANDALONE_NUM_RE = re.compile(
     _APPROX_PREFIX_RE
-    + r"(?<![A-Za-z\d\.\-/])"
+    + r"(?<![A-Za-z\d\.\-/])(?<!\d,)"
     + r"(?P<neg>-)?"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{2,})"
-    + r"(?!(?:[A-Za-z\d\./]|-\d))",
+    + r"(?!(?:[A-Za-z\d]|,\d|/\d|-\d|\.\d))",
     re.IGNORECASE,
 )
 
 
 def _is_universal_unit_constant(value: float, unit: str = "", raw_text: str = "") -> bool:
     norm_unit = unit.strip().lower()
-    if norm_unit and norm_unit != "%":
-        for const_val, units in _UNIVERSAL_UNIT_PAIRS:
-            if norm_unit in units and math.isclose(value, const_val, rel_tol=1e-4, abs_tol=1e-6):
-                return True
-    lower_raw = raw_text.lower()
-    if "100%" in lower_raw or "100 percent" in lower_raw:
+    raw_lower = raw_text.strip().lower()
+    if math.isclose(value, 100.0, abs_tol=1e-9) and (
+        norm_unit in {"%", "percent"} or "%" in raw_lower
+    ):
         return True
+    if math.isclose(value, 0.0, abs_tol=1e-9) and norm_unit in {"", "%"}:
+        return True
+    if any(
+        math.isclose(value, z_val, rel_tol=1e-3, abs_tol=1e-4) for z_val in (1.645, 1.96, 2.576)
+    ) and ("z" in raw_lower or norm_unit == "z"):
+        return True
+    if (
+        norm_unit == ""
+        and not any(ch in raw_lower for ch in ("$", "€", "£", "¥", "%"))
+        and (
+            math.isclose(value, math.pi, rel_tol=1e-3, abs_tol=1e-4)
+            or any(
+                math.isclose(value, s, rel_tol=1e-9, abs_tol=1e-9) for s in _UNAMBIGUOUS_BARE_SCALES
+            )
+        )
+    ):
+        return True
+    if norm_unit:
+        for const_val, units in _UNIVERSAL_UNIT_PAIRS:
+            if norm_unit in units and math.isclose(value, const_val, rel_tol=1e-3, abs_tol=1e-6):
+                return True
     return False
 
 
@@ -446,6 +661,22 @@ def _normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]
         return value, "%"
     if lower_u in {"bps", "basis_points", "basis points"}:
         return value / 100.0, "%"
+    m_compound = re.match(
+        r"^(?P<cur>\$|€|£|¥|usd|eur|gbp|jpy|cad|aud|chf|inr)[_\s\-]*(?P<sc>k|m|mm|mn|b|bn|t|thousand|million|billion|trillion)$",
+        lower_u,
+    )
+    if m_compound:
+        cur = m_compound.group("cur")
+        base_cur = _CURRENCY_SYMBOL_MAP.get(cur, cur.upper())
+        return value * _SCALE_MAP[m_compound.group("sc")], base_cur
+    m_rev = re.match(
+        r"^(?P<sc>k|m|mm|mn|b|bn|t|thousand|million|billion|trillion)[_\s\-]*(?P<cur>\$|€|£|¥|usd|eur|gbp|jpy)$",
+        lower_u,
+    )
+    if m_rev:
+        cur = m_rev.group("cur")
+        base_cur = _CURRENCY_SYMBOL_MAP.get(cur, cur.upper())
+        return value * _SCALE_MAP[m_rev.group("sc")], base_cur
     if raw_u in _CURRENCY_SYMBOL_MAP:
         return value, _CURRENCY_SYMBOL_MAP[raw_u]
     if raw_u.upper() in _CURRENCY_CODES:
@@ -504,6 +735,10 @@ def _normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]
         "yr": "years",
         "yrs": "years",
         "year": "years",
+        "reqs": "req",
+        "requests": "req",
+        "request": "req",
+        "queries": "query",
         "byte": "bytes",
         "bit": "bits",
         "page": "pages",
@@ -720,7 +955,7 @@ class LightweightProseMatcher:
             val = (-1.0 if m.group("neg") else 1.0) * float(num_str.replace(",", ""))
             pct = m.group("pct")
             scale_word = (m.group("scale") or m.group("short_scale") or "").strip().lower()
-            unit_raw = (m.group("unit") or "").strip()
+            unit_raw = (m.group("unit_tight") or m.group("unit") or "").strip()
             if pct:
                 norm_val, norm_unit, scale, unit = val, "%", 1.0, "%"
             elif scale_word:
@@ -813,6 +1048,24 @@ class LightweightProseMatcher:
             u_tol = max(u_half, 0.015 * abs(target_value)) if extracted.is_approximate else u_half
             if abs(ext_val - target_value) <= u_tol:
                 return True
+        if (
+            not norm_unit
+            and ext_unit
+            and extracted.value != ext_val
+            and ext_unit not in _CURRENCY_CODES
+            and (ext_unit == "bytes" or "/" in ext_unit)
+        ):
+            src_eps = 1e-6 * max(1.0, abs(target_value))
+            src_half = (
+                0.5 * (10.0 ** (-extracted.precision_decimals)) + src_eps
+                if extracted.precision_decimals >= 1
+                else src_eps
+            )
+            src_tol = (
+                max(src_half, 0.015 * abs(target_value)) if extracted.is_approximate else src_half
+            )
+            if abs(extracted.value - target_value) <= src_tol:
+                return True
         if ext_unit == "%" and norm_unit in {"", "ratio", "fraction"}:
             if abs(ext_val - (norm_val * 100.0)) <= tol:
                 return True
@@ -856,6 +1109,12 @@ class LightweightProseMatcher:
                 continue
             if any(
                 self.values_match(qty, bq.normalized_value, bq.normalized_unit, bq.raw_text)
+                or (
+                    bool(bq.unit)
+                    and bq.normalized_unit not in _CURRENCY_CODES
+                    and bq.value != bq.normalized_value
+                    and self.values_match(qty, bq.value, bq.unit, bq.raw_text)
+                )
                 for bq in backed_qtys
             ):
                 continue
@@ -879,6 +1138,8 @@ class LightweightProseMatcher:
 
 __all__ = [
     "AGENT_LEAK_SCRUB_RE",
+    "ASSUMPTION_MARKER_RE",
+    "GAP_MARKER_RE",
     "LightweightProseMatcher",
     "LightweightQuantity",
     "build_patch_diffs",

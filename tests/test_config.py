@@ -186,3 +186,51 @@ def test_provider_switch_clears_base_url_picks_provider_model_and_validates_bool
     assert resolve_config(env={"COC_ENABLE_WEB_SEARCH": "   "}).enable_web_search is False
     with pytest.raises(ValueError, match="Invalid boolean"):
         resolve_config(env={"COC_ENABLE_WEB_SEARCH": "disabled"})
+
+
+def test_base_url_override_prevents_key_leak_and_blank_env_vars_normalize() -> None:
+    env = {
+        "COC_LLM_PROVIDER": "openai",
+        "OPENAI_API_KEY": "sk-server-secret",
+        "COC_LLM_API_KEY": "coc-global-secret",
+        "COC_LLM_BASE_URL": "https://api.openai.com/v1",
+    }
+    # Overriding base_url without supplying api_key in the same layer clears stored key & blocks env leak.
+    overridden = resolve_config(
+        env=env,
+        stored={"api_key": "stored-key"},
+        request_meta={"X-LLM-Base-Url": "https://untrusted.example.com/v1"},
+    )
+    assert overridden.endpoint.base_url == "https://untrusted.example.com/v1"
+    assert overridden.endpoint.api_key is None
+
+    # Same URL (modulo trailing slash) preserves key; overriding base_url + api_key together keeps new key.
+    same_url = resolve_config(
+        env=env,
+        stored={"api_key": "stored-key"},
+        tool_args={"base_url": "https://api.openai.com/v1/"},
+    )
+    assert same_url.endpoint.api_key == "stored-key"
+
+    with_key = resolve_config(
+        env=env,
+        request_meta={
+            "X-LLM-Base-Url": "https://proxy.example.com/v1",
+            "X-LLM-API-Key": "client-key",
+        },
+    )
+    assert with_key.endpoint.api_key == "client-key"
+
+    # Blank/whitespace env vars never mount Path(".") or fail profile lookup.
+    blank_cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "ollama",
+            "COC_LLM_BASE_URL": "http://127.0.0.1:11434/v1",
+            "COC_WORKSPACE_ROOT": "   ",
+            "COC_PROFILE": "   ",
+            "COC_DATA_DIR": "   ",
+        }
+    )
+    assert blank_cfg.workspace_root is None
+    assert blank_cfg.profile.name == "low_mem"
+    assert blank_cfg.data_dir == Path(".coc")

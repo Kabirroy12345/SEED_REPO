@@ -21,6 +21,7 @@ from chain_of_command.contracts import (
 )
 from chain_of_command.graph.models import (
     CollisionRecord,
+    DefectClass,
     ExecutionPlan,
     GraphDelta,
     GraphSnapshot,
@@ -29,6 +30,7 @@ from chain_of_command.graph.models import (
     NodeStatus,
     PeerEnvelope,
     RejectionTicket,
+    StagedPatch,
     TaskNode,
     TaskStatus,
 )
@@ -128,6 +130,21 @@ class DAGScheduler:
     async def _sync_state(self, tasks: Iterable[TaskNode]) -> None:
         await self._scadg.sync_tasks(list(tasks))
 
+    async def _restore_staged_patches(
+        self,
+        agent_id: str,
+        prior: list[StagedPatch],
+        *,
+        sync: bool = True,
+    ) -> None:
+        restore_fn = getattr(self._ws, "restore_agent_staged_patches", None)
+        if callable(restore_fn):
+            restore_fn(agent_id, prior)
+            if sync:
+                staged = getattr(self._ws, "staged_patches", None)
+                if isinstance(staged, list):
+                    await self._scadg.sync_patches(staged)
+
     async def _notify_collisions(
         self, res_collisions: list[CollisionRecord], sender_agent: str
     ) -> None:
@@ -157,6 +174,7 @@ class DAGScheduler:
         task: TaskNode,
         all_tasks: list[TaskNode],
         static_prefix: str,
+        progress_cb: ProgressCallback | None = None,
     ) -> list[str]:
         """Run one specialist through bounded rework, Stage 3A/3B gates, and Conformal Back-Off."""
         async with self._sem:
@@ -204,16 +222,20 @@ class DAGScheduler:
                 if not commit_res.accepted:
                     occ_retries += 1
                     if occ_retries <= 2 and not self._budget.exhausted():
-                        restore_fn = getattr(self._ws, "restore_agent_staged_patches", None)
-                        if callable(restore_fn):
-                            restore_fn(task.assigned_agent, agent_staged_before)
+                        await self._restore_staged_patches(
+                            task.assigned_agent, agent_staged_before, sync=False
+                        )
                         continue
                     # Fall back to un-versioned merge on final OCC retry
                     commit_res = await self._scadg.commit_delta(spec_res.delta)
 
                 staged = getattr(self._ws, "staged_patches", None)
+                staged_delta_patch = False
                 if isinstance(staged, list):
                     await self._scadg.sync_patches(staged)
+                    staged_delta_patch = sum(
+                        1 for p in staged if getattr(p, "agent_id", None) == task.assigned_agent
+                    ) > len(agent_staged_before)
 
                 stale_triggered_nodes.extend(commit_res.stale_node_ids)
                 if commit_res.collisions:
@@ -232,12 +254,36 @@ class DAGScheduler:
                     thinking=spec_res.thinking,
                     logprobs=spec_res.logprobs,
                 )
+                if (
+                    not stage3a_tickets
+                    and not submitted_ids
+                    and not spec_res.draft_text.strip()
+                    and not staged_delta_patch
+                ):
+                    stage3a_tickets.append(
+                        RejectionTicket(
+                            ticket_id=f"empty_{task.task_id}_{task.rework_count}",
+                            target_node_id=task.task_id,
+                            defect_class=DefectClass.UNSUPPORTED_CLAIM,
+                            auditor_name="det_gate",
+                            concrete_evidence=(
+                                f"Task '{task.task_id}' submitted an empty GraphDelta with no figures, "
+                                "claims, assumptions, decisions, prose, or staged patches."
+                            ),
+                            required_fix=(
+                                "Emit a populated JSON GraphDelta with grounded figures, claims, "
+                                "assumptions, or knowledge gaps."
+                            ),
+                            severity="hard",
+                        )
+                    )
 
                 promoted_param_ids: set[str] = set()
                 stage3b_tickets: list[RejectionTicket] = []
                 if not stage3a_tickets and submitted_ids and not self._budget.exhausted():
                     task.status = TaskStatus.AUDITING
                     await self._sync_state(all_tasks)
+                    await self._emit_task_progress(all_tasks, task, progress_cb)
                     verdict = await self._auditors.audit_specialist(
                         snap_now,
                         task.task_id,
@@ -270,18 +316,23 @@ class DAGScheduler:
                         for n in iter_snapshot_nodes(snap_accept)
                         if getattr(n, "id", None)
                     }
-                    clean_alive = {
-                        nid
-                        for nid in (clean_prior_ids - rejected_ever_ids)
-                        if status_by_id.get(nid) not in {NodeStatus.STALE, NodeStatus.REJECTED}
+                    non_promotable = {
+                        NodeStatus.REJECTED,
+                        NodeStatus.DISPUTED,
+                        NodeStatus.STALE,
+                        NodeStatus.SUPERSEDED,
                     }
-                    promote_ids = current_set | clean_alive
+                    promote_ids = {
+                        nid
+                        for nid in (current_set | (clean_prior_ids - rejected_ever_ids))
+                        if status_by_id.get(nid) not in non_promotable
+                    }
                     status_updates: dict[str, NodeStatus] = {
                         nid: NodeStatus.VERIFIED for nid in promote_ids
                     }
-                    # Reject only failed or superseded draft nodes from earlier attempts.
+                    # Reject only active draft nodes left over from earlier attempts.
                     for stale_draft in draft_ids_to_clean - promote_ids:
-                        if status_by_id.get(stale_draft) != NodeStatus.STALE:
+                        if status_by_id.get(stale_draft) not in non_promotable:
                             status_updates[stale_draft] = NodeStatus.REJECTED
                     stale_from_cleanup = await self._scadg.set_node_statuses(
                         status_updates,
@@ -291,6 +342,7 @@ class DAGScheduler:
                     task.status = TaskStatus.VERIFIED
                     self._bus.mark_exited(task.assigned_agent)
                     await self._sync_state(all_tasks)
+                    await self._emit_task_progress(all_tasks, task, progress_cb)
                     await asyncio.to_thread(
                         self._store.append_event,
                         self._run_id,
@@ -300,6 +352,7 @@ class DAGScheduler:
                     return stale_triggered_nodes
 
                 if decision.action == LoopActionType.REWORK and not self._budget.exhausted():
+                    await self._restore_staged_patches(task.assigned_agent, agent_staged_before)
                     await self._scadg.record_rejections(valid_tickets)
                     submitted_set = set(submitted_ids)
                     failed_targets = {
@@ -325,6 +378,7 @@ class DAGScheduler:
                     task.status = TaskStatus.REWORK
                     task.rework_count += 1
                     await self._sync_state(all_tasks)
+                    await self._emit_task_progress(all_tasks, task, progress_cb)
                     await asyncio.to_thread(
                         self._store.append_event,
                         self._run_id,
@@ -338,6 +392,7 @@ class DAGScheduler:
                     continue
 
                 # Bounded Conformal Back-Off (ROLLBACK_AND_BACKOFF / CONFORMAL_BACKOFF / BRANCH_CONDITIONAL / exhausted)
+                await self._restore_staged_patches(task.assigned_agent, agent_staged_before)
                 await self._scadg.record_rejections(valid_tickets)
                 backed_targets = await self._loop.apply_conformal_backoff(
                     self._scadg,
@@ -348,14 +403,15 @@ class DAGScheduler:
                 )
                 # Ensure rejected offending nodes are not left in active PROPOSED status.
                 snap_post_bo = self._scadg.get_snapshot()
+                bo_status_by_id = {
+                    getattr(n, "id", ""): getattr(n, "status", None)
+                    for n in iter_snapshot_nodes(snap_post_bo)
+                    if getattr(n, "id", None)
+                }
                 active_ids = {
                     nid: NodeStatus.REJECTED
-                    for nid in set(backed_targets) | set(submitted_ids)
-                    if any(
-                        getattr(n, "id", None) == nid
-                        and getattr(n, "status", None) == NodeStatus.PROPOSED
-                        for n in iter_snapshot_nodes(snap_post_bo)
-                    )
+                    for nid in set(backed_targets) | draft_ids_to_clean
+                    if bo_status_by_id.get(nid) == NodeStatus.PROPOSED
                 }
                 if active_ids:
                     await self._scadg.set_node_statuses(active_ids)
@@ -363,7 +419,18 @@ class DAGScheduler:
                 task.status = TaskStatus.BACKED_OFF
                 self._bus.mark_exited(task.assigned_agent)
                 await self._sync_state(all_tasks)
+                await self._emit_task_progress(all_tasks, task, progress_cb)
                 return stale_triggered_nodes
+
+    @staticmethod
+    async def _emit_task_progress(
+        all_tasks: list[TaskNode],
+        task: TaskNode,
+        progress_cb: ProgressCallback | None,
+    ) -> None:
+        done_count = sum(1 for t in all_tasks if t.status in _TERMINAL_TASK_STATUSES)
+        prog = round(min(0.75, 0.15 + 0.60 * (done_count / max(1, len(all_tasks)))), 3)
+        await _emit_progress(progress_cb, prog, f"{task.task_id}:{task.status.value.lower()}")
 
     async def run(
         self,
@@ -374,7 +441,6 @@ class DAGScheduler:
     ) -> list[TaskNode]:
         """Execute DAG waves with verification barriers, wave audit, ATMS re-runs & cancellation."""
         tasks = [t.model_copy(deep=True) for t in plan.tasks]
-        task_by_id = {t.task_id: t for t in tasks}
         for t in tasks:
             self._bus.register(t.assigned_agent)
         await self._sync_state(tasks)
@@ -411,7 +477,7 @@ class DAGScheduler:
 
                 active_children = [
                     asyncio.create_task(
-                        self._run_task_lifecycle(t, tasks, static_prefix),
+                        self._run_task_lifecycle(t, tasks, static_prefix, progress_cb=progress_cb),
                         name=f"coc-{self._run_id}-{t.task_id}",
                     )
                     for t in ready_wave
@@ -442,7 +508,7 @@ class DAGScheduler:
                 affected_tasks = [
                     t
                     for t in tasks
-                    if t.status in {TaskStatus.VERIFIED, TaskStatus.BACKED_OFF}
+                    if t.status == TaskStatus.VERIFIED
                     and (
                         t.assigned_agent in stale_agents
                         or t.assigned_agent in disputed_agents
@@ -498,20 +564,55 @@ class DAGScheduler:
                     reset_fn()
 
             # Mark any tasks skipped due to exhaustion or unresolved cycles as FAILED cleanly
-            for tid, task in task_by_id.items():
+            final_completed = {
+                t.task_id for t in tasks if t.status in {TaskStatus.VERIFIED, TaskStatus.BACKED_OFF}
+            }
+            for task in tasks:
                 if task.status not in _TERMINAL_TASK_STATUSES:
+                    missing_deps = [d for d in task.depends_on if d not in final_completed]
+                    if self._budget.exhausted():
+                        calls_used = getattr(self._budget, "calls_used", None)
+                        elapsed_fn = getattr(self._budget, "elapsed_sec", None)
+                        elapsed = elapsed_fn() if callable(elapsed_fn) else None
+                        if (
+                            isinstance(calls_used, int)
+                            and calls_used >= self._profile.max_llm_calls
+                        ):
+                            reason = (
+                                f"Skipped before wave started: LLM call budget exhausted "
+                                f"({calls_used}/{self._profile.max_llm_calls} calls)."
+                            )
+                        elif isinstance(elapsed, int | float):
+                            reason = (
+                                f"Skipped before wave started: wall-clock time budget exhausted "
+                                f"({elapsed:.1f}s / {self._profile.time_budget_sec}s)."
+                            )
+                        else:
+                            reason = "Skipped before wave started: run budget exhausted."
+                    elif missing_deps:
+                        reason = f"Blocked: upstream dependency {', '.join(missing_deps)} did not complete."
+                    else:
+                        reason = "Skipped: task could not be scheduled before DAG termination."
                     task.status = TaskStatus.FAILED
                     self._bus.mark_exited(task.assigned_agent)
-                    _ = tid
+                    await asyncio.to_thread(
+                        self._store.append_event,
+                        self._run_id,
+                        "task_failed",
+                        {
+                            "task_id": task.task_id,
+                            "reason": reason,
+                            "depends_on": list(task.depends_on),
+                        },
+                    )
             await self._sync_state(tasks)
             return tasks
-        except asyncio.CancelledError:
+        finally:
             for child in active_children:
                 if not child.done():
                     child.cancel()
             if active_children:
                 await asyncio.gather(*active_children, return_exceptions=True)
-            raise
 
 
 __all__ = ["DAGScheduler"]

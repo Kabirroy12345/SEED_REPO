@@ -11,7 +11,7 @@ import json
 import os
 import sys
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -164,10 +164,19 @@ def _resolve_cli_config(args: argparse.Namespace) -> RuntimeConfig:
 class _ObservatoryRunController:
     """Dependency-injected live launch & cancel controller wired by `cli.py` into Observatory."""
 
-    def __init__(self, base_config: RuntimeConfig, store: RunStore) -> None:
+    def __init__(
+        self,
+        base_config: RuntimeConfig,
+        store: RunStore,
+        *,
+        external_tasks: Mapping[str, asyncio.Task[Any]] | None = None,
+        cancel_timeout_sec: float = 2.0,
+    ) -> None:
         self._base_config = base_config
         self._store = store
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._external_tasks = external_tasks
+        self._cancel_timeout_sec = cancel_timeout_sec
 
     def runtime_defaults(self) -> dict[str, Any]:
         return {
@@ -207,11 +216,7 @@ class _ObservatoryRunController:
         tool_args: dict[str, Any] = {
             "provider": provider,
             "model": model_raw or (self._base_config.endpoint.model if same_provider else None),
-            "base_url": (
-                str(payload.get("base_url")).strip()
-                if payload.get("base_url")
-                else (self._base_config.endpoint.base_url if same_provider else None)
-            ),
+            "base_url": self._base_config.endpoint.base_url if same_provider else None,
             "profile": str(payload.get("profile") or "").strip() or self._base_config.profile.name,
             "enable_web_search": bool(payload.get("enable_web_search", False)),
             "workspace_root": (
@@ -221,10 +226,7 @@ class _ObservatoryRunController:
             ),
             "data_dir": str(self._base_config.data_dir),
         }
-        api_key = str(payload.get("api_key") or "").strip()
-        if api_key:
-            tool_args["api_key"] = api_key
-        elif same_provider and self._base_config.endpoint.api_key:
+        if same_provider and self._base_config.endpoint.api_key:
             tool_args["api_key"] = self._base_config.endpoint.api_key
         return resolve_config(tool_args=tool_args)
 
@@ -391,7 +393,7 @@ class _ObservatoryRunController:
     async def launch(self, payload: dict[str, Any]) -> dict[str, Any]:
         prompt = str(payload["prompt"]).strip()
         mode = str(payload.get("mode") or "team").strip().lower()
-        apply_patches = bool(payload.get("apply_patches", True))
+        apply_patches = False if mode == "ab_pair" else bool(payload.get("apply_patches", True))
         raw_ws = str(payload.get("workspace_path") or "").strip() or None
 
         cfg = self._resolve_launch_config(payload)
@@ -429,14 +431,22 @@ class _ObservatoryRunController:
         if status is None:
             raise KeyError(f"Run '{run_id}' not found.")
 
-        task = self._tasks.get(run_id)
+        task = self._tasks.get(run_id) or (
+            self._external_tasks.get(run_id) if self._external_tasks is not None else None
+        )
         if task is not None and not task.done():
             task.cancel()
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                await asyncio.wait_for(asyncio.shield(task), timeout=self._cancel_timeout_sec)
             except (asyncio.CancelledError, TimeoutError, Exception):
                 pass
             updated = self._store.get_run_status(run_id)
+            if not task.done():
+                return {
+                    "run_id": run_id,
+                    "cancelled": False,
+                    "state": updated.state.value if updated else status.state.value,
+                }
             return {
                 "run_id": run_id,
                 "cancelled": True,
@@ -477,9 +487,9 @@ class _ObservatoryRunController:
 async def _serve_async(args: argparse.Namespace) -> int:
     cfg = _resolve_cli_config(args)
     store = RunStore(cfg.data_dir / "coc.db")
-    controller = _ObservatoryRunController(cfg, store)
+    mcp, mcp_state = create_mcp_server(cfg, store)
+    controller = _ObservatoryRunController(cfg, store, external_tasks=mcp_state.tasks)
     try:
-        mcp, _state = create_mcp_server(cfg, store)
         tasks: list[asyncio.Task[Any]] = []
 
         if args.ui_port is not None:
@@ -494,7 +504,7 @@ async def _serve_async(args: argparse.Namespace) -> int:
             is_stdio = args.transport == "stdio"
             ui_config = uvicorn.Config(
                 obs_app,
-                host=args.host,
+                host="127.0.0.1",
                 port=args.ui_port,
                 log_level="warning" if is_stdio else "info",
                 access_log=not is_stdio,

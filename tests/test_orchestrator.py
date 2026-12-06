@@ -177,6 +177,9 @@ async def test_low_mem_non_decomposable_runs_unified_specialist_and_merged_audit
         assert result.snapshot.tasks[0].status == TaskStatus.VERIFIED
         # LOW_MEM profile must invoke 1 merged blind audit call rather than 3 separate calls
         assert saw_merged_auditor == 1
+        events = {e["type"]: e["payload"] for e in store.list_events("run_low_mem")}
+        assert "planning_started" in events
+        assert events["plan_compiled"]["tasks"] and events["plan_compiled"]["rationale"]
         assert "sympy" not in sys.modules
         assert "z3" not in sys.modules
     finally:
@@ -1183,5 +1186,618 @@ async def test_dag_occ_retry_discards_aborted_attempt_staged_patch(tmp_path: Pat
         await sched.run(plan, "[STATIC PREFIX]")
         assert attempts == 2
         assert ws.staged_patches == []
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_synthesizer_retries_thinking_off_on_empty_reasoning_reply() -> None:
+    from chain_of_command.agents.constitution import EPISTEMIC_CONSTITUTION, META_SKILLS
+    from chain_of_command.agents.det_gate import DeterministicGate
+    from chain_of_command.agents.synthesizer import Synthesizer
+    from chain_of_command.graph.models import ClaimNode, EpistemicTier, GraphSnapshot
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.tools.sandbox import PythonSandbox
+
+    seen_modes: list[str] = []
+
+    class _EmptyThenProseLLM(_RoutingScriptLLM):
+        async def complete(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            temperature: float = 0.2,
+            max_tokens: int = 1536,
+            expect_logprobs: bool = False,
+            thinking_mode: str = "default",
+            thinking_budget: int | None = None,
+        ) -> LLMResponse:
+            seen_modes.append(thinking_mode)
+            if len(seen_modes) == 1:
+                return LLMResponse(
+                    text="", thinking="Exhausted budget thinking.", output_tokens=512
+                )
+            return LLMResponse(
+                text="Final concise answer: net profit margin cannot be computed without cost data.",
+                output_tokens=24,
+            )
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
+    snap = GraphSnapshot(
+        run_id="run_synth_retry",
+        claims=[
+            ClaimNode(
+                id="C1_gap",
+                text="[KNOWLEDGE_GAP] Missing cost data.",
+                epistemic_tier=EpistemicTier.KNOWLEDGE_GAP,
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    outline = projector.compile_synthesis_outline(snap)
+    assert "[KNOWLEDGE_GAP] [KNOWLEDGE_GAP]" not in outline
+
+    synth = Synthesizer(
+        _EmptyThenProseLLM(lambda *_: ""),
+        projector,
+        DeterministicGate(PythonSandbox()),
+        BudgetGovernor(cfg.profile),
+        cfg.profile,
+    )
+    answer, tickets = await synth.compile_final_answer("[STATIC PREFIX]", snap)
+    assert seen_modes == ["low", "off"]
+    assert "APPROVED SCADG SYNTHESIS OUTLINE" not in answer
+    assert "net profit margin" in answer
+    assert tickets == []
+
+
+@pytest.mark.asyncio
+async def test_lane1_lead_expr_specialist_float_synth_redaction_and_dag_guards(
+    tmp_path: Path,
+) -> None:
+    from chain_of_command.agents.auditors import BlindAuditors
+    from chain_of_command.agents.constitution import EPISTEMIC_CONSTITUTION, META_SKILLS
+    from chain_of_command.agents.det_gate import DeterministicGate
+    from chain_of_command.agents.lead import _coerce_plan, _valid_python_expr
+    from chain_of_command.agents.specialist import SpecialistResult, _coerce_float
+    from chain_of_command.agents.synthesizer import Synthesizer
+    from chain_of_command.graph.models import (
+        ClaimNode,
+        EpistemicTier,
+        ExecutionPlan,
+        FigureNode,
+        FigureOrigin,
+        GraphDelta,
+        GraphSnapshot,
+        NodeStatus,
+        PromptFactNode,
+        TaskNode,
+    )
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.graph.scadg import SCADGEngine
+    from chain_of_command.messaging.bus import MessageBus
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.scheduler.dag import DAGScheduler
+    from chain_of_command.scheduler.loop_control import LoopController
+    from chain_of_command.tools.sandbox import PythonSandbox
+
+    # 1. Lead _valid_python_expr rejects statements; _coerce_plan strips bare leading `assert `.
+    assert _valid_python_expr("cost <= 100") is True
+    assert _valid_python_expr("cost = 100") is False
+    assert _valid_python_expr("import os") is False
+    plan_coerced = _coerce_plan(
+        {
+            "constraints": [
+                {"id": "K1", "description": "stmt", "expression_py": "cost = 100"},
+                {"id": "K2", "description": "assert", "expression_py": "assert cost <= 100"},
+                {"id": "K3", "description": "tuple", "expression_py": "assert cost <= 100, 'bad'"},
+            ]
+        },
+        prompt="Keep cost <= 100.",
+        run_id="run_expr",
+        workspace_listing=None,
+    )
+    assert [(c.id, c.expression_py) for c in plan_coerced.constraints] == [("K2", "cost <= 100")]
+
+    # 2. Specialist _coerce_float parses numbers followed by words containing e/E.
+    assert _coerce_float("100 EUR") == 100.0
+    assert _coerce_float("50 percent") == 50.0
+    assert _coerce_float("$1,250.50") == 1250.5
+    assert _coerce_float("-2.5e-1 ms") == -0.25
+
+    # 3. Synthesizer fallback redacts URLs/figures before sentence periods without corrupting percentages.
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
+    synth_snap = GraphSnapshot(
+        run_id="run_redact",
+        prompt_facts=[PromptFactNode(id="P1", quote="Rate is 10%.")],
+        figures=[
+            FigureNode(
+                id="F_rate",
+                entity="plan",
+                metric="rate",
+                value=10.0,
+                raw_text="10%",
+                unit="%",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+                owner_agent="spec_1",
+                status=NodeStatus.VERIFIED,
+            )
+        ],
+    )
+    bad_prose = "Rate is 10%. Extra count is 42. See https://fake.example.com/report."
+    synth = Synthesizer(
+        _RoutingScriptLLM(lambda *_: bad_prose),
+        projector,
+        DeterministicGate(PythonSandbox()),
+        BudgetGovernor(cfg.profile),
+        cfg.profile,
+    )
+    final_txt, leftover = await synth.compile_final_answer("[STATIC PREFIX]", synth_snap)
+    assert leftover == []
+    assert "10%" in final_txt
+    assert "https://fake.example.com/report" not in final_txt
+    assert "Extra count is [removed]." in final_txt
+
+    # 4. DAG: ACCEPT never promotes DISPUTED/REJECTED; REWORK/BACKED_OFF restore staged patches & clean prior drafts;
+    #    wave exception cancels unfinished sibling tasks in finally:.
+    ws_dir = tmp_path / "ws_guards"
+    ws_dir.mkdir()
+    (ws_dir / "a.txt").write_text("orig\n", encoding="utf-8")
+    store = RunStore(tmp_path / "guards.db")
+    try:
+        scadg = SCADGEngine("run_bo", store=store)
+        p1 = PromptFactNode(id="P1", quote="Keep value at 10.")
+        await scadg.commit_delta(GraphDelta(agent_id="lead", task_id="intake", prompt_facts=[p1]))
+        ws = WorkspaceTools(ws_dir, scadg, owner_globs={"spec_1": ["a.txt"]}, run_id="run_bo")
+        t_bo = TaskNode(
+            task_id="T_bo",
+            title="Rework then backoff",
+            objective="Emit bad claim twice",
+            meta_skill="constraint_verifier",
+            assigned_agent="spec_1",
+            owner_globs=["a.txt"],
+        )
+        attempt = 0
+
+        class _ReworkBackoffSpec:
+            async def execute_task(self, t: TaskNode, _sp: str, _b: str) -> SpecialistResult:
+                nonlocal attempt
+                attempt += 1
+                if attempt == 1:
+                    ws.stage_file_edit(t.assigned_agent, "a.txt", "BAD_ATTEMPT_1\n")
+                    return SpecialistResult(
+                        task_id=t.task_id,
+                        agent_id=t.assigned_agent,
+                        draft_text="Unsourced 99% plus valid 10.",
+                        delta=GraphDelta(
+                            agent_id=t.assigned_agent,
+                            task_id=t.task_id,
+                            figures=[
+                                FigureNode(
+                                    id="F_keep_draft",
+                                    entity="e",
+                                    metric="m",
+                                    value=10.0,
+                                    raw_text="10",
+                                    origin=FigureOrigin.PROMPT,
+                                    source_ids=["P1"],
+                                    owner_agent=t.assigned_agent,
+                                )
+                            ],
+                            claims=[
+                                ClaimNode(
+                                    id="C_bad1",
+                                    text="Unsourced 99%.",
+                                    epistemic_tier=EpistemicTier.DERIVED,
+                                    supported_by=["P1"],
+                                    owner_agent=t.assigned_agent,
+                                )
+                            ],
+                        ),
+                    )
+                # Attempt 1 patch must have been restored on REWORK.
+                assert ws.staged_patches == []
+                ws.stage_file_edit(t.assigned_agent, "a.txt", "BAD_ATTEMPT_2\n")
+                return SpecialistResult(
+                    task_id=t.task_id,
+                    agent_id=t.assigned_agent,
+                    draft_text="Still unsourced 88%.",
+                    delta=GraphDelta(
+                        agent_id=t.assigned_agent,
+                        task_id=t.task_id,
+                        claims=[
+                            ClaimNode(
+                                id="C_bad2",
+                                text="Unsourced 88%.",
+                                epistemic_tier=EpistemicTier.DERIVED,
+                                supported_by=["P1"],
+                                owner_agent=t.assigned_agent,
+                            )
+                        ],
+                    ),
+                )
+
+        budget = BudgetGovernor(cfg.profile)
+        sbx = PythonSandbox()
+        bus = MessageBus("run_bo", store, scadg=scadg)
+        sched = DAGScheduler(
+            scadg=scadg,
+            store=store,
+            bus=bus,
+            specialist_runner=_ReworkBackoffSpec(),  # type: ignore[arg-type] # reason: focused unit spy
+            det_gate=DeterministicGate(sbx, workspace=ws),
+            auditors=BlindAuditors(
+                _RoutingScriptLLM(lambda *_: '{"tickets": []}'), projector, sbx, budget, scadg=scadg
+            ),
+            loop_controller=LoopController(r_max=1, c_max=1, budget=budget),
+            projector=projector,
+            budget=budget,
+            llm=_RoutingScriptLLM(lambda *_: '{"actions": []}'),
+            sandbox=sbx,
+            workspace=ws,
+            profile=cfg.profile,
+            run_id="run_bo",
+        )
+        done_tasks = await sched.run(
+            ExecutionPlan(
+                run_id="run_bo",
+                decomposable=False,
+                decomposability_rationale="Single.",
+                tasks=[t_bo],
+                prompt_facts=[p1],
+            ),
+            "[STATIC PREFIX]",
+        )
+        assert done_tasks[0].status == TaskStatus.BACKED_OFF
+        assert ws.staged_patches == []
+        figs_bo = {f.id: f.status for f in scadg.get_snapshot().figures}
+        assert figs_bo["F_keep_draft"] == NodeStatus.REJECTED
+
+        # ACCEPT never promotes DISPUTED/REJECTED nodes back to VERIFIED (nor clobbers DISPUTED).
+        scadg_acc = SCADGEngine("run_acc_guard", store=store)
+        await scadg_acc.commit_delta(
+            GraphDelta(
+                agent_id="lead",
+                task_id="intake",
+                prompt_facts=[p1],
+                figures=[
+                    FigureNode(
+                        id="F_existing",
+                        entity="x",
+                        metric="m",
+                        value=10.0,
+                        raw_text="10",
+                        origin=FigureOrigin.ASSUMPTION,
+                        owner_agent="spec_0",
+                    )
+                ],
+            )
+        )
+
+        class _DisputedAcceptSpec:
+            async def execute_task(self, t: TaskNode, _sp: str, _b: str) -> SpecialistResult:
+                return SpecialistResult(
+                    task_id=t.task_id,
+                    agent_id=t.assigned_agent,
+                    draft_text="Submitted conflicting estimate.",
+                    delta=GraphDelta(
+                        agent_id=t.assigned_agent,
+                        task_id=t.task_id,
+                        figures=[
+                            FigureNode(
+                                id="F_disp",
+                                entity="x",
+                                metric="m",
+                                value=99.0,
+                                raw_text="99",
+                                origin=FigureOrigin.ASSUMPTION,
+                                owner_agent=t.assigned_agent,
+                            )
+                        ],
+                    ),
+                )
+
+        from tests.fakes import FakeDeterministicGate
+
+        sched_acc = DAGScheduler(
+            scadg=scadg_acc,
+            store=store,
+            bus=MessageBus("run_acc_guard", store, scadg=scadg_acc),
+            specialist_runner=_DisputedAcceptSpec(),  # type: ignore[arg-type] # reason: focused unit spy
+            det_gate=FakeDeterministicGate(),
+            auditors=BlindAuditors(
+                _RoutingScriptLLM(lambda *_: '{"tickets": []}'),
+                projector,
+                sbx,
+                budget,
+                scadg=scadg_acc,
+            ),
+            loop_controller=LoopController(r_max=0, c_max=0, budget=budget),
+            projector=projector,
+            budget=budget,
+            llm=_RoutingScriptLLM(lambda *_: "{}"),
+            sandbox=sbx,
+            workspace=ws,
+            profile=cfg.profile,
+            run_id="run_acc_guard",
+        )
+        await sched_acc.run(
+            ExecutionPlan(
+                run_id="run_acc_guard",
+                decomposable=False,
+                decomposability_rationale="Single.",
+                tasks=[
+                    TaskNode(
+                        task_id="T_acc",
+                        title="Accept guard",
+                        objective="Emit colliding figure",
+                        meta_skill="constraint_verifier",
+                        assigned_agent="spec_1",
+                    )
+                ],
+                prompt_facts=[p1],
+            ),
+            "[STATIC PREFIX]",
+        )
+        assert {f.id: f.status for f in scadg_acc.get_snapshot().figures}["F_disp"] == (
+            NodeStatus.DISPUTED
+        )
+
+        # Wave RuntimeError cancels slow sibling cleanly in finally:.
+        sibling_cancelled = False
+        scadg_err = SCADGEngine("run_err", store=store)
+        bus_err = MessageBus("run_err", store, scadg=scadg_err)
+
+        class _ExplodingWaveSpec:
+            async def execute_task(self, t: TaskNode, _sp: str, _b: str) -> SpecialistResult:
+                nonlocal sibling_cancelled
+                if t.task_id == "T_boom":
+                    await asyncio.sleep(0.01)
+                    raise RuntimeError("boom in T_boom")
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    sibling_cancelled = True
+                    raise
+                return SpecialistResult(
+                    task_id=t.task_id,
+                    agent_id=t.assigned_agent,
+                    draft_text="",
+                    delta=GraphDelta(agent_id=t.assigned_agent, task_id=t.task_id),
+                )
+
+        sched_err = DAGScheduler(
+            scadg=scadg_err,
+            store=store,
+            bus=bus_err,
+            specialist_runner=_ExplodingWaveSpec(),  # type: ignore[arg-type] # reason: focused unit spy
+            det_gate=DeterministicGate(sbx),
+            auditors=BlindAuditors(
+                _RoutingScriptLLM(lambda *_: '{"tickets": []}'),
+                projector,
+                sbx,
+                budget,
+                scadg=scadg_err,
+            ),
+            loop_controller=LoopController(r_max=1, c_max=1, budget=budget),
+            projector=projector,
+            budget=budget,
+            llm=_RoutingScriptLLM(lambda *_: "{}"),
+            sandbox=sbx,
+            workspace=ws,
+            profile=cfg.profile,
+            run_id="run_err",
+        )
+        with pytest.raises(RuntimeError, match="boom in T_boom"):
+            await sched_err.run(
+                ExecutionPlan(
+                    run_id="run_err",
+                    decomposable=True,
+                    decomposability_rationale="Two siblings.",
+                    tasks=[
+                        TaskNode(
+                            task_id="T_boom",
+                            title="Boom",
+                            objective="Fail",
+                            meta_skill="constraint_verifier",
+                            assigned_agent="spec_1",
+                        ),
+                        TaskNode(
+                            task_id="T_slow",
+                            title="Slow",
+                            objective="Wait",
+                            meta_skill="constraint_verifier",
+                            assigned_agent="spec_2",
+                        ),
+                    ],
+                    prompt_facts=[p1],
+                ),
+                "[STATIC PREFIX]",
+            )
+        assert sibling_cancelled is True
+    finally:
+        store.close()
+
+    # 5. Orchestrator discards patches from non-VERIFIED tasks before apply_run_patches.
+    ws_orch = tmp_path / "ws_orch_unverified"
+    ws_orch.mkdir()
+    (ws_orch / "good.txt").write_text("OLD_GOOD\n", encoding="utf-8")
+    (ws_orch / "bad.txt").write_text("OLD_BAD\n", encoding="utf-8")
+    store_orch = RunStore(tmp_path / "orch_unv.db")
+    cfg_orch = cfg.model_copy(update={"r_max": 0})
+
+    def _orch_resp(msgs: list[dict[str, str]], _tmode: ThinkingMode, _idx: int) -> str:
+        sys_txt = "\n".join(m["content"] for m in msgs if m["role"] == "system")
+        user_txt = "\n".join(m["content"] for m in msgs if m["role"] == "user")
+        if "Lead Architect" in user_txt:
+            return json.dumps(
+                {
+                    "decomposable": True,
+                    "rationale": "Two independent files.",
+                    "prompt_facts": [{"id": "P1", "quote": "Edit good.txt and bad.txt."}],
+                    "tasks": [
+                        {
+                            "task_id": "T1",
+                            "title": "Good edit",
+                            "objective": "Update good.txt",
+                            "owner_globs": ["good.txt"],
+                        },
+                        {
+                            "task_id": "T2",
+                            "title": "Bad edit",
+                            "objective": "Update bad.txt",
+                            "owner_globs": ["bad.txt"],
+                        },
+                    ],
+                }
+            )
+        if "context-blind" in sys_txt or "Cross-Step Contradiction Auditor" in sys_txt:
+            return json.dumps({"tickets": []})
+        if "Conformal Back-Off" in sys_txt:
+            return json.dumps({"actions": []})
+        if "APPROVED SCADG SYNTHESIS OUTLINE" in user_txt:
+            return "Updated good.txt only."
+        if "TASK T1:" in user_txt:
+            if "TOOL_RESULT" not in user_txt:
+                return json.dumps(
+                    {
+                        "tool": "stage_file_edit",
+                        "args": {"path": "good.txt", "new_content": "NEW_GOOD\n"},
+                    }
+                )
+            return json.dumps({"draft_text": "Updated good.txt (@P1).", "delta": {}})
+        if "TASK T2:" in user_txt:
+            if "TOOL_RESULT" not in user_txt:
+                return json.dumps(
+                    {
+                        "tool": "stage_file_edit",
+                        "args": {"path": "bad.txt", "new_content": "NEW_BAD\n"},
+                    }
+                )
+            # Hallucinated figure forces T2 to BACKED_OFF with r_max=0.
+            return json.dumps({"draft_text": "Unsourced 77% improvement.", "delta": {}})
+        return json.dumps({"draft_text": "ok", "delta": {}})
+
+    orch = RunOrchestrator(cfg_orch, store_orch, llm_client=_RoutingScriptLLM(_orch_resp))
+    try:
+        res_orch = await orch.run(
+            "Edit good.txt and bad.txt.",
+            run_id="run_unv_patch",
+            workspace_path=ws_orch,
+            apply_patches=True,
+        )
+        assert res_orch.applied_patches == ["good.txt"]
+        assert (ws_orch / "good.txt").read_text(encoding="utf-8") == "NEW_GOOD\n"
+        assert (ws_orch / "bad.txt").read_text(encoding="utf-8") == "OLD_BAD\n"
+    finally:
+        store_orch.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_delta_not_rubber_stamped_task_failed_reason_and_large_repair_budget(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    from chain_of_command.config import ModelEndpointConfig
+    from chain_of_command.llm.client import LLMClient
+
+    # 1. Large max_tokens repair gets >=2048 tokens instead of truncating at 512.
+    seen_max_tokens: list[int] = []
+
+    def _repair_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_max_tokens.append(int(body["max_tokens"]))
+        if len(seen_max_tokens) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "demo",
+                    "choices": [{"message": {"role": "assistant", "content": "{truncated"}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 50},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "demo",
+                "choices": [{"message": {"role": "assistant", "content": '{"draft_text": "ok"}'}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            },
+        )
+
+    client = LLMClient(
+        ModelEndpointConfig(provider="openai", model="demo", base_url="http://demo.local/v1"),
+        transport=httpx.MockTransport(_repair_handler),
+        retry_delay=0.0,
+    )
+    try:
+        _, parsed = await client.complete_json_with_repair(
+            [{"role": "user", "content": "emit delta"}],
+            max_tokens=2560,
+        )
+        assert parsed.payload == {"draft_text": "ok"}
+        assert seen_max_tokens[1] == 2560
+    finally:
+        await client.aclose()
+
+    # 2. Empty GraphDelta triggers SCHEMA_VIOLATION (not VERIFIED), and exhausted Wave 1 emits task_failed reason.
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    tight_profile = cfg.profile.model_copy(update={"max_llm_calls": 3})
+    cfg = cfg.model_copy(update={"profile": tight_profile, "r_max": 0})
+    store = RunStore(tmp_path / "empty_and_fail_reason.db")
+
+    def _resp(messages: list[dict[str, str]], _thinking: str, _call_idx: int) -> str:
+        sys_txt = " ".join(m["content"] for m in messages if m["role"] == "system")
+        user_txt = " ".join(m["content"] for m in messages if m["role"] == "user")
+        if "Lead Architect" in sys_txt or "Decomposability" in user_txt:
+            return json.dumps(
+                {
+                    "decomposable": True,
+                    "decomposability_rationale": "Two-wave DAG",
+                    "prompt_facts": [{"id": "P1", "quote": "Check item."}],
+                    "tasks": [
+                        {
+                            "task_id": "T1",
+                            "title": "Wave 0",
+                            "objective": "Emit empty",
+                            "depends_on": [],
+                        },
+                        {
+                            "task_id": "T2",
+                            "title": "Wave 1",
+                            "objective": "Depends on T1",
+                            "depends_on": ["T1"],
+                        },
+                    ],
+                }
+            )
+        if "APPROVED SCADG SYNTHESIS OUTLINE" in user_txt:
+            return "Final fallback."
+        if "TASK T1:" in user_txt:
+            return "{}"
+        return json.dumps({"tickets": [], "actions": []})
+
+    try:
+        orch = RunOrchestrator(cfg, store, llm_client=_RoutingScriptLLM(_resp))
+        res = await orch.run("Check item.", run_id="run_empty_and_fail")
+        snap = store.load_graph_snapshot(res.run_id)
+        assert snap is not None
+        status_by_task = {t.task_id: t.status for t in snap.tasks}
+        assert status_by_task["T1"] == TaskStatus.BACKED_OFF
+        assert status_by_task["T2"] == TaskStatus.FAILED
+        assert any(
+            tk.target_node_id == "T1" and tk.defect_class.value == "UNSUPPORTED_CLAIM"
+            for tk in snap.rejections
+        )
+        events = store.list_events(res.run_id)
+        fail_evts = [e for e in events if e["type"] == "task_failed"]
+        assert len(fail_evts) == 1
+        assert fail_evts[0]["payload"]["task_id"] == "T2"
+        assert "budget exhausted" in fail_evts[0]["payload"]["reason"].lower()
     finally:
         store.close()

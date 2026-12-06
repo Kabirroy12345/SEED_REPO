@@ -38,8 +38,11 @@ _NEGATIVE_RE = re.compile(
     r"UNCERTAIN|UNVERIFIED|UNSUPPORTED|CONFLICTING|UNKNOWN|INCORRECT|INACCURATE)\b",
     re.IGNORECASE,
 )
-_Z3_UNSAT_LINE_RE = re.compile(r"(?im)^\s*(?:unsat|contradiction(?:\s*[:!-].*)?)\s*$")
-_Z3_NEGATED_UNSAT_RE = re.compile(r"(?i)\b(?:no|not|without|zero)\s+(?:unsat|contradiction)\b")
+_Z3_UNSAT_LINE_RE = re.compile(r"(?i)(?:\bunsat\b|^\s*contradiction(?:\s*[:!-].*)?\s*$)")
+_Z3_NEGATED_UNSAT_RE = re.compile(
+    r"(?i)(?:\b(?:no|not|without|zero)\s+(?:unsat|contradiction)\b"
+    r"|\b(?:unsat|contradiction)\s*[:=-]\s*(?:none|false|no|0|absent)\b)"
+)
 
 _EVSE_TEMPLATES: tuple[str, str, str] = (
     "Evaluate the following standalone general statement strictly from established factual "
@@ -83,7 +86,7 @@ def _stdout_proves_unsat(stdout: str) -> bool:
     for line in stdout.splitlines():
         if _Z3_NEGATED_UNSAT_RE.search(line):
             continue
-        if _Z3_UNSAT_LINE_RE.match(line):
+        if _Z3_UNSAT_LINE_RE.search(line):
             return True
     return False
 
@@ -174,7 +177,12 @@ class BlindAuditors:
         self._budget.record_call(resp.input_tokens, resp.output_tokens)
 
         payload = parsed.payload if isinstance(parsed.payload, dict) else None
-        tickets = _parse_tickets_from_payload(payload, auditor_name, default_defect)
+        immutable_ids = {p.id for p in snapshot.prompt_facts} | {e.id for e in snapshot.evidence}
+        tickets = [
+            tk
+            for tk in _parse_tickets_from_payload(payload, auditor_name, default_defect)
+            if tk.target_node_id not in immutable_ids
+        ]
 
         if allow_script and payload:
             script = str(payload.get("z3_script") or payload.get("python_script") or "").strip()
@@ -233,6 +241,9 @@ class BlindAuditors:
                 "You are a context-blind combined verification auditor (Source & Numeric Entailment, "
                 "Cross-Step Contradiction, and Epistemic Trace Inversion). You see ONLY stripped records "
                 "and cited evidence spans. Never critique tone, style, or formatting. "
+                "EXPLICIT_ASSUMPTION and KNOWLEDGE_GAP claims backed by a declared ASSUMPTION (with sensitivity "
+                "threshold) or explicit CONDITIONAL_ON branch ARE valid transparent disclosures—never reject "
+                "them or conditional COMPUTED figures merely because the assumption is PROPOSED/unverified. "
                 'Emit ONLY JSON: {"tickets": [{"target_node_id", "defect_class", '
                 '"concrete_evidence", "required_fix"}], "z3_script": ""}.'
             )
@@ -251,20 +262,32 @@ class BlindAuditors:
             source_prompt = (
                 "You are the context-blind Source & Numeric Entailment Auditor. Verify strict entailment "
                 "between cited PROMPT_FACT/EVIDENCE spans and each CLAIM/FIGURE (catch entity swaps, "
-                "extrapolations, and denominator shifts). Reject ONLY falsifiable factual defects; "
-                'never emit style nitpicks. Return JSON: {"tickets": [{"target_node_id", '
-                '"defect_class", "concrete_evidence", "required_fix"}]}.'
+                "extrapolations, and denominator shifts). PROMPT_FACT (P*) lines are authoritative inputs; "
+                "accept verified E_sbx_* sandbox outputs and standard unit conversions. Never reject an "
+                "ASSUMPTION, EXPLICIT_ASSUMPTION, or KNOWLEDGE_GAP node for disclosing a sensitivity "
+                "boundary, and never reject conditional COMPUTED figures solely because an accompanying "
+                "ASSUMPTION notes sensitivity. Reject ONLY falsifiable factual defects; never emit style "
+                'nitpicks. Return JSON: {"tickets": [{"target_node_id", "defect_class", '
+                '"concrete_evidence", "required_fix"}]}.'
             )
             contradiction_prompt = (
                 "You are the context-blind Contradiction Auditor (Python/Z3-backed). Detect logical, "
-                "numeric, schedule, or budget incompatibilities across nodes. Optionally provide a "
-                "self-contained Python/Z3 script in 'z3_script' printing 'unsat' on infeasibility. "
-                'Return JSON: {"tickets": [...], "target_node_id": "", "z3_script": ""}.'
+                "numeric, schedule, or budget incompatibilities across nodes. Do NOT treat an explicit "
+                "ASSUMPTION's sensitivity boundary or explicit CONDITIONAL_ON branch as a contradiction. "
+                "Optionally provide a self-contained Python/Z3 script in 'z3_script' printing 'unsat' on "
+                'infeasibility. Return JSON: {"tickets": [...], "target_node_id": "", "z3_script": ""}.'
             )
             epistemic_prompt = (
                 "You are the context-blind Epistemic Falsifier running Trace Inversion. Check whether "
                 "any conclusion silently shifts premises or papers over an unanswerable sub-question. "
-                'Reject ONLY falsifiable epistemic defects. Return JSON: {"tickets": '
+                "An EXPLICIT_ASSUMPTION or KNOWLEDGE_GAP claim citing a declared ASSUMPTION (with "
+                "sensitivity_threshold) IS proper disclosure—do NOT reject EXPLICIT_ASSUMPTION, KNOWLEDGE_GAP, "
+                "or any COMPUTED/DERIVED claim or DECISION that explicitly discloses its dependency via "
+                "conditional_on or citing its ASSUMPTION ID (A*) in supported_by/text merely because the "
+                "ASSUMPTION is PROPOSED/unverified. Never reject a calculation solely for relying on "
+                "an explicit PROMPT_FACT premise given in P* or a declared ASSUMPTION in the same slice, "
+                "and never reject a specialist task for awaiting downstream synthesis. Reject ONLY "
+                'undisclosed epistemic leaps. Return JSON: {"tickets": '
                 '[{"target_node_id", "defect_class", "concrete_evidence", "required_fix"}]}.'
             )
 
@@ -360,8 +383,11 @@ class BlindAuditors:
             NodeStatus.SUPERSEDED,
             NodeStatus.STALE,
             NodeStatus.DISPUTED,
+            NodeStatus.BACKED_OFF,
         }
         lines: list[str] = ["CROSS-SPECIALIST ANONYMIZED SCADG SLICE"]
+        for pf in snapshot.prompt_facts:
+            lines.append(f"PROMPT_FACT {pf.id}: {pf.quote}")
         for fig in snapshot.figures:
             if fig.status not in excluded_statuses:
                 lines.append(
@@ -375,11 +401,20 @@ class BlindAuditors:
                     f"{assumption.assumed_value_or_range} ({assumption.statement})"
                 )
         for claim in snapshot.claims:
-            if claim.status not in excluded_statuses:
-                lines.append(f"CLAIM {claim.id} [{claim.epistemic_tier.value}]: {claim.text}")
+            if (
+                claim.status not in excluded_statuses
+                and claim.epistemic_tier != EpistemicTier.KNOWLEDGE_GAP
+            ):
+                lines.append(
+                    f"CLAIM {claim.id} [{claim.epistemic_tier.value}, supported_by={claim.supported_by}]: "
+                    f"{claim.text}"
+                )
         for dec in snapshot.decisions:
             if dec.status not in excluded_statuses:
-                lines.append(f"DECISION {dec.id}: {dec.action} (depends_on={dec.depends_on})")
+                lines.append(
+                    f"DECISION {dec.id}: {dec.action} "
+                    f"(depends_on={dec.depends_on}, conditional_on={dec.conditional_on})"
+                )
         for con in snapshot.constraints:
             if con.status not in excluded_statuses:
                 lines.append(f"CONSTRAINT {con.id}: {con.description} | expr={con.expression_py}")
@@ -387,8 +422,11 @@ class BlindAuditors:
         blind_slice = _scrub_identities("\n".join(lines), snapshot)
         system_prompt = (
             "You are the context-blind Cross-Step Contradiction Auditor with Python/Z3 access. "
-            "Inspect figures, claims, decisions, and constraints across independent branches. "
-            "When numerical, timeline, or budget constraints may conflict, emit a self-contained "
+            "Inspect ONLY genuine numerical, timeline, or logical contradictions across branches. "
+            "PROMPT_FACT lines are authoritative inputs; never ask to re-verify primary sources, "
+            "never reject EXPLICIT_ASSUMPTION/KNOWLEDGE_GAP/CONDITIONAL_ON disclosures, and never emit "
+            "a ticket for a CONSTRAINT whose equation holds mathematically. "
+            "When constraints/timelines truly conflict across branches, emit a self-contained "
             "Z3/Python script in 'z3_script' that prints 'unsat' if infeasible. "
             'Return JSON: {"tickets": [{"target_node_id", "defect_class", '
             '"concrete_evidence", "required_fix"}], "target_node_id": "", "z3_script": ""}.'
@@ -408,7 +446,7 @@ class BlindAuditors:
         stripped = text.strip()
         if not stripped:
             return False
-        first_token = re.split(r"[\s:,\.\-\n]+", stripped, maxsplit=1)[0].upper()
+        first_token = re.split(r"[\s:,\.\-\n]+", stripped, maxsplit=1)[0].strip("*`\"'()[]").upper()
         if first_token in {"TRUE", "YES", "VERIFIED", "SUPPORTED", "ESTABLISHED"}:
             return True
         if first_token in {"FALSE", "NO", "UNCERTAIN", "UNVERIFIED", "CONFLICTING", "UNKNOWN"}:

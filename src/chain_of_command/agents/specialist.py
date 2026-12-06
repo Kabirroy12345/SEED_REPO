@@ -37,22 +37,25 @@ from chain_of_command.graph.models import (
 from chain_of_command.llm.parser import extract_thought_and_payload
 
 _MAX_BATCH_TOOLS = 6
-_FLOAT_STRIP_RE = re.compile(r"[^0-9.\-+eE]")
+_FLOAT_NUM_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 _AT_ID_RE = re.compile(r"^@([A-Za-z0-9_.\-]+)$")
 _DELTA_SCHEMA_HINT = (
-    '{"draft_text": "...", "delta": {'
-    '"figures": [{"id": "F1", "entity": "...", "metric": "...", "value": 0.0, '
-    '"raw_text": "...", "unit": "...", "denominator": "total", "time_scope": "unspecified", '
-    '"origin": "FILE|COMPUTED|PROMPT|WEB|STANDARD_CONSTANT|ASSUMPTION", '
+    '{"draft_text": "1-3 concise sentences summarizing verified findings (Synthesizer writes final brief)", "delta": {'
+    '"figures": [{"id": "F_<TASK>_1", "entity": "...", "metric": "...", "value": 0.0, '
+    '"raw_text": "...", "unit": "...", "origin": "FILE|COMPUTED|PROMPT|WEB|STANDARD_CONSTANT|ASSUMPTION", '
     '"source_ids": ["exact_evidence_or_prompt_id_without_at"]}], '
-    '"assumptions": [{"id": "A1", "statement": "...", "parameter_name": "...", "assumed_value_or_range": "..."}], '
-    '"claims": [{"id": "C1", "text": "...", "epistemic_tier": "DIRECT|COMPUTED|DERIVED|EXPLICIT_ASSUMPTION|PARAMETRIC_PROPOSED|KNOWLEDGE_GAP", "supported_by": ["E_...", "F1"], "centrality": 0.8}], '
-    '"decisions": [{"id": "D1", "action": "...", "rationale_ids": ["C1"], "depends_on": []}], '
-    '"constraints": [{"id": "K1", "description": "...", "expression_py": "...", "bound_keys": []}], '
-    '"edges": [{"source_id": "...", "target_id": "...", "edge_type": "SUPPORTS|DERIVED_FROM|DEPENDS_ON|CONTRADICTS|SUPERSEDES|CONDITIONAL_ON"}]}}\n'
-    "Grounding rules: Every empirical number in `draft_text` MUST have a matching entry in `delta.figures` "
-    "with non-empty `source_ids` using exact IDs returned by tools/prompt facts (no `@` prefix). "
-    "File figures use origin=FILE citing `E_file_...`; sandbox outputs use origin=COMPUTED citing `E_sbx_...`."
+    '"assumptions": [{"id": "A_<TASK>_1", "statement": "...", "parameter_name": "...", "assumed_value_or_range": "...", "sensitivity_threshold": "..."}], '
+    '"claims": [{"id": "C_<TASK>_1", "text": "...", "epistemic_tier": "PROMPT_FACT|SOURCE_VERIFIED|COMPUTED|DERIVED|EXPLICIT_ASSUMPTION|PARAMETRIC_PROPOSED|KNOWLEDGE_GAP", "supported_by": ["E_...", "F_<TASK>_1"]}], '
+    '"decisions": [{"id": "D_<TASK>_1", "action": "...", "rationale_ids": ["C_<TASK>_1"], "depends_on": []}], '
+    '"constraints": [{"id": "K_<TASK>_1", "description": "...", "expression_py": "...", "bound_keys": []}], '
+    '"edges": []}}\n'
+    "Grounding & compactness rules: Prefix EVERY new node ID with your TASK_ID (F_T1_1, A_T2_1, C_T3_1) and stay strictly in TASK scope. "
+    "Omit empty arrays and omit 'edges' except for SUPERSEDES or CONTRADICTS (SCADG auto-links source_ids/supported_by). "
+    "Every empirical or proposed numeric value in draft_text/claims MUST appear in delta.figures or delta.assumptions with non-empty source_ids (no '@'): "
+    "prompt values -> origin=PROMPT citing P*; file values -> origin=FILE citing E_file_*; "
+    "sandbox outputs (including derived policy sums/margins) -> origin=COMPUTED citing E_sbx_*; "
+    "proposed policy/design parameters not given in the prompt (e.g., retry delays, multipliers, TTLs, thresholds) -> declare in delta.assumptions with sensitivity_threshold, "
+    "and cite their A* ID in assumption-dependent claims. Constraints require valid Python boolean expression_py."
 )
 
 
@@ -71,9 +74,12 @@ class SpecialistResult(StrictModel):
 def _coerce_float(raw: Any, raw_text: str = "") -> float:
     if isinstance(raw, int | float) and not isinstance(raw, bool):
         return float(raw)
-    cleaned = _FLOAT_STRIP_RE.sub("", str(raw if raw is not None else raw_text))
+    text = str(raw if raw not in (None, "") else raw_text).replace(",", "")
+    match = _FLOAT_NUM_RE.search(text)
+    if match is None:
+        return 0.0
     try:
-        return float(cleaned) if cleaned else 0.0
+        return float(match.group(0))
     except ValueError:
         return 0.0
 
@@ -379,7 +385,7 @@ class SpecialistRunner:
         self._run_id = run_id
         self._ws_enabled = workspace_enabled
         self._web_enabled = web_enabled
-        self._max_turns = max(2, max_turns or (6 if profile.name == "low_mem" else 8))
+        self._max_turns = max(2, max_turns or (4 if profile.name == "low_mem" else 5))
 
     def _protocol_instructions(self, *, tools_allowed: bool) -> str:
         if not tools_allowed:
@@ -570,7 +576,13 @@ class SpecialistRunner:
             low_calls = isinstance(rem_calls, int) and rem_calls <= 2
             final_turn = (turn + 1 >= self._max_turns) or low_calls
             t_mode = (
-                "off" if final_turn else ("low" if self._budget.is_degraded_mode() else "default")
+                "off"
+                if final_turn
+                else (
+                    "low"
+                    if (turn > 0 or task.rework_count > 0 or self._budget.is_degraded_mode())
+                    else "default"
+                )
             )
             if final_turn and turn > 0:
                 messages[-1]["content"] += f"\n\n{self._protocol_instructions(tools_allowed=False)}"
@@ -591,7 +603,8 @@ class SpecialistRunner:
                 fallback = extract_thought_and_payload(resp)
                 payload = fallback.payload if isinstance(fallback.payload, dict) else None
 
-            tool_reqs = [] if final_turn else _extract_tool_requests(payload)
+            raw_tool_reqs = _extract_tool_requests(payload)
+            tool_reqs = [] if final_turn else raw_tool_reqs
             if tool_reqs:
                 obs_parts: list[str] = []
                 for tool_name, tool_args in tool_reqs:
@@ -608,12 +621,27 @@ class SpecialistRunner:
                     break
                 continue
 
-            if payload is not None:
+            if payload is not None and not (final_turn and raw_tool_reqs):
                 last_payload = payload
+                malformed_json_blob = False
             else:
-                last_payload = {"draft_text": last_text}
+                malformed_json_blob = (
+                    bool(final_turn and raw_tool_reqs)
+                    or last_text.lstrip().startswith(("{", "```"))
+                    or any(
+                        tok in last_text
+                        for tok in (
+                            '"delta"',
+                            '"claims"',
+                            '"figures"',
+                            '"tool_calls"',
+                            '"centrality"',
+                        )
+                    )
+                )
+                last_payload = {} if malformed_json_blob else {"draft_text": last_text}
 
-            # Guard against empty emissions (or dropped rework deltas with zero SCADG nodes).
+            # Guard against empty/truncated JSON emissions (or dropped rework deltas with zero SCADG nodes).
             probe_delta, probe_text = _coerce_delta(last_payload, task)
             has_delta_nodes = bool(
                 probe_delta.figures
@@ -623,8 +651,10 @@ class SpecialistRunner:
                 or probe_delta.constraints
             )
             has_staged_patches = bool(getattr(self._ws, "staged_patches", ()))
-            is_empty_submission = (not probe_text and not has_delta_nodes) or (
-                task.rework_count > 0 and not has_delta_nodes and not has_staged_patches
+            is_empty_submission = (
+                malformed_json_blob
+                or (not probe_text and not has_delta_nodes)
+                or (task.rework_count > 0 and not has_delta_nodes and not has_staged_patches)
             )
             if is_empty_submission and not final_turn and not self._budget.exhausted():
                 messages.append(
@@ -634,14 +664,36 @@ class SpecialistRunner:
                     {
                         "role": "user",
                         "content": (
-                            "Empty submission rejected: you emitted neither tool calls nor any "
-                            "GraphDelta claims/figures/draft_text. Invoke the required tools now "
+                            "Empty or malformed submission rejected: you emitted neither tool calls nor a valid "
+                            "GraphDelta with claims/figures/draft_text. Invoke the required tools now "
                             '(`{"tool_calls": [{"tool": "...", "args": {...}}]}`) or return a '
-                            "populated JSON GraphDelta."
+                            "populated single valid JSON GraphDelta (no markdown fences)."
                         ),
                     }
                 )
                 continue
+            if is_empty_submission and final_turn and not self._budget.exhausted():
+                # One compact think-off salvage pass so a single final-turn JSON error does not lose prior tool work.
+                salvage_msgs = [
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your final response was empty or unparseable JSON. Return ONLY a concise, valid "
+                            f"JSON object matching:\n{_DELTA_SCHEMA_HINT}"
+                        ),
+                    },
+                ]
+                s_resp, s_parsed = await self._llm.complete_json_with_repair(
+                    salvage_msgs,
+                    max_tokens=self._profile.max_output_tokens_reasoning,
+                    thinking_mode="off",
+                )
+                self._budget.record_call(s_resp.input_tokens, s_resp.output_tokens)
+                turns_used += 1
+                s_payload = s_parsed.payload if isinstance(s_parsed.payload, dict) else None
+                if s_payload is not None:
+                    last_payload = s_payload
             break
 
         inbox_left = await self._drain_inbox(agent_id)

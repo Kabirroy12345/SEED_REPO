@@ -41,6 +41,13 @@ _HESITATION_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_META_SCHEMA_HESITATION_RE = re.compile(
+    r"\bmaybe\s+(?:(?:we|i)\s+(?:should|can|could|need\s+to)\s+"
+    r"(?:add|include|note|mention|put|omit|create|list|emit)|"
+    r"(?:no|an?)\s+(?:decision|constraint|assumption|claim|figure)s?\b)"
+    r"|\bdelta\.(?:figures|claims|assumptions|decisions|constraints|edges)\b",
+    re.IGNORECASE,
+)
 _NUMBER_RE = re.compile(
     r"(?<!\w)(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:([kKmMbB])(?![a-zA-Z0-9_])|(?=[a-zA-Z]+(?![0-9_])|\W|$))"
 )
@@ -222,8 +229,19 @@ def repair_json_text(raw: str) -> str:
     return "".join(out)
 
 
-def _scan_balanced_braces(text: str, *, allow_single_quote: bool) -> list[str]:
-    """Extract balanced `{...}` spans in a single O(n) pass using an open-brace stack."""
+def _is_json_object_start(text: str, brace_idx: int, *, allow_single_quote: bool) -> bool:
+    j = brace_idx + 1
+    n = len(text)
+    while j < n and text[j].isspace():
+        j += 1
+    if j >= n:
+        return False
+    ch = text[j]
+    return ch in {'"', "}", "/", "“", "‘"} or (allow_single_quote and ch == "'")
+
+
+def _scan_balanced_spans(text: str, *, allow_single_quote: bool) -> list[tuple[int, int]]:
+    """Return outermost balanced `{...}` JSON `(start, end)` spans in a single O(n) pass."""
     spans: list[tuple[int, int]] = []
     stack: list[int] = []
     in_quote: str | None = None
@@ -245,14 +263,19 @@ def _scan_balanced_braces(text: str, *, allow_single_quote: bool) -> list[str]:
         ):
             in_quote = ch
         elif ch == "{":
-            stack.append(idx)
+            if stack or _is_json_object_start(text, idx, allow_single_quote=allow_single_quote):
+                stack.append(idx)
         elif ch == "}" and stack:
             start = stack.pop()
-            spans.append((start, idx + 1))
+            if not stack:
+                spans.append((start, idx + 1))
 
-    # Drop nested spans enclosed inside a larger closed object when contiguous top-level spans exist;
-    # keeping closing order puts the latest outermost object last for `reversed(...)`.
-    return [text[s:e] for s, e in spans]
+    return spans
+
+
+def _scan_balanced_braces(text: str, *, allow_single_quote: bool) -> list[str]:
+    """Extract outermost balanced `{...}` JSON spans in a single O(n) pass."""
+    return [text[s:e] for s, e in _scan_balanced_spans(text, allow_single_quote=allow_single_quote)]
 
 
 def _extract_balanced_objects(text: str) -> list[str]:
@@ -279,9 +302,10 @@ def extract_thought_and_payload(response: LLMResponse) -> ParsedOutput:
     """Split `<think>` traces and extract/repair the final JSON payload block."""
     thinking, reasoning = split_thinking(response.text, response.thinking)
 
-    explicit_blocks: list[str] = []
+    explicit_blocks: list[tuple[str, int]] = []
     for match in _JSON_BLOCK_RE.finditer(reasoning):
-        block = (match.group(1) if match.group(1) is not None else match.group(2) or "").strip()
+        group_idx = 1 if match.group(1) is not None else 2
+        block = (match.group(group_idx) or "").strip()
         if not block:
             continue
         # Skip bare fenced blocks that are clearly non-JSON prose/code unless marked ===JSON===.
@@ -291,30 +315,43 @@ def extract_thought_and_payload(response: LLMResponse) -> ParsedOutput:
             and not match.group(0).lower().startswith("```json")
         ):
             continue
-        explicit_blocks.append(block)
+        explicit_blocks.append((block, match.start(group_idx)))
 
+    explicit_err: str | None = None
     if explicit_blocks:
-        # Try from last to first; if an unclosed ===JSON=== block has trailing prose, extract
-        # balanced objects within it first, while still failing on truncated JSON.
-        last_block = explicit_blocks[-1]
+        last_block, last_start = explicit_blocks[-1]
         payload, err = _parse_json_dict(last_block)
         if payload is not None:
             return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=payload)
+        explicit_err = err
+        if last_block.count("{") > last_block.count("}") or last_block.count(
+            "["
+        ) > last_block.count("]"):
+            # Recover full JSON if inner triple backticks split a fenced block early;
+            # genuinely truncated JSON has no closed outermost object spanning `last_start`.
+            spanning = list(
+                dict.fromkeys(
+                    reasoning[s:e]
+                    for allow_sq in (False, True)
+                    for s, e in _scan_balanced_spans(reasoning, allow_single_quote=allow_sq)
+                    if s <= last_start < e
+                )
+            )
+            for obj in reversed(spanning):
+                obj_payload, _ = _parse_json_dict(obj)
+                if obj_payload is not None:
+                    return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=obj_payload)
+            return ParsedOutput(
+                reasoning=reasoning, thinking=thinking, payload=None, parse_error=err
+            )
         for obj in reversed(_extract_balanced_objects(last_block)):
             obj_payload, _ = _parse_json_dict(obj)
             if obj_payload is not None:
                 return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=obj_payload)
-        if last_block.count("{") > last_block.count("}") or last_block.count(
-            "["
-        ) > last_block.count("]"):
-            return ParsedOutput(
-                reasoning=reasoning, thinking=thinking, payload=None, parse_error=err
-            )
-        for block in reversed(explicit_blocks[:-1]):
+        for block, _ in reversed(explicit_blocks[:-1]):
             payload, _ = _parse_json_dict(block)
             if payload is not None:
                 return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=payload)
-        return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=None, parse_error=err)
 
     last_obj_err: str | None = None
     for obj in reversed(_extract_balanced_objects(reasoning)):
@@ -322,9 +359,12 @@ def extract_thought_and_payload(response: LLMResponse) -> ParsedOutput:
         if payload is not None:
             return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=payload)
         last_obj_err = last_obj_err or err
-    if last_obj_err is not None:
+    if last_obj_err is not None or explicit_err is not None:
         return ParsedOutput(
-            reasoning=reasoning, thinking=thinking, payload=None, parse_error=last_obj_err
+            reasoning=reasoning,
+            thinking=thinking,
+            payload=None,
+            parse_error=last_obj_err or explicit_err,
         )
 
     return ParsedOutput(
@@ -415,7 +455,7 @@ def scan_thought_hesitation(
             if not snippet:
                 continue
             match = _HESITATION_RE.search(snippet)
-            if match is None:
+            if match is None or _META_SCHEMA_HESITATION_RE.search(snippet):
                 continue
             c_nums = _norm_numbers(snippet)
             c_words = _keywords(snippet)

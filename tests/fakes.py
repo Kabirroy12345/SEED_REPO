@@ -242,6 +242,12 @@ class FakeMessageBus:
         q = self.queues.get(agent_id)
         if q is None:
             return None
+        if timeout <= 0:
+            try:
+                _, _, env = q.get_nowait()
+                return env
+            except asyncio.QueueEmpty:
+                return None
         try:
             _, _, env = await asyncio.wait_for(q.get(), timeout=timeout)
             return env

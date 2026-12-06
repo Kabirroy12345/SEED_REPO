@@ -286,3 +286,21 @@ async def test_deadlock_cycle_detection_staggered_exit_scadg_fastpath_and_low_me
         assert len(persisted_answers) == 1
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_receive_zero_timeout_drains_queued_messages_immediately() -> None:
+    from tests.fakes import FakeMessageBus
+
+    store = RunStore(":memory:")
+    try:
+        for bus in (MessageBus("run_bus", store), FakeMessageBus()):
+            bus.register("spec_1")
+            bus.register("spec_2")
+            assert await bus.receive("spec_2", timeout=0.0) is None
+            assert await bus.send(_env(msg_id="m_zero", payload="instant")) is True
+            got = await bus.receive("spec_2", timeout=0.0)
+            assert got is not None and got.msg_id == "m_zero"
+            assert await bus.receive("spec_2", timeout=0.0) is None
+    finally:
+        store.close()

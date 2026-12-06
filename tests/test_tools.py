@@ -637,3 +637,169 @@ async def test_audit_fixes_patch_hash_guard_sandbox_fs_jail_and_dns_pinning(
     assert u6 == "https://[2606:2800:220:1::]/v6"
     assert h6 == {"Host": "example.com"}
     assert ext6 == {"sni_hostname": "example.com"}
+
+
+@pytest.mark.asyncio
+async def test_sandbox_closure_isolation_pathlib_symlinks_destructive_os_and_cleanup(
+    tmp_path: Path,
+) -> None:
+    from chain_of_command.tools.sandbox import _force_cleanup_dir
+
+    scadg = FakeSCADG("run_sbx_hard")
+    sbx = PythonSandbox(timeout_sec=15, rss_limit_mb=512, vmem_limit_mb=1536)
+    host_file = tmp_path / "host_victim.txt"
+    host_file.write_text("keep", encoding="utf-8")
+    host_dir = tmp_path / "host_dir"
+    host_dir.mkdir()
+
+    # pathlib.Path works while network urllib submodules stay blocked
+    _, ok_path = await sbx.execute(
+        "from pathlib import Path; print(Path('.').is_dir())",
+        scadg,
+        "spec_1",
+    )
+    assert ok_path.ok is True and ok_path.stdout.strip() == "True"
+
+    blocked = await sbx.execute_batch(
+        {
+            "main_tamper": "import sys; sys.modules['__main__'].BLOCKED_ROOTS = frozenset(); import socket",
+            "getframe": "import sys; sys._getframe(0)",
+            "z3_from_addr": "import z3, z3.z3core; z3.z3core.ctypes.c_int.from_address(1)",
+            "z3_pyapi": "import z3, z3.z3core; print(z3.z3core.ctypes.pythonapi)",
+            "urllib_err": "import urllib.error",
+            "urllib_robot": "import urllib.robotparser",
+            "symlink": f"import os; os.symlink({str(host_file)!r}, 'esc_link')",
+            "hardlink": f"import os; os.link({str(host_file)!r}, 'esc_hard')",
+            "unlink_host": f"import os; os.unlink({str(host_file)!r})",
+            "chmod_host": f"import os; os.chmod({str(host_file)!r}, 0o777)",
+            "truncate_host": f"import os; os.truncate({str(host_file)!r}, 0)",
+            "rename_host": f"import os; os.rename({str(host_file)!r}, 'stolen.txt')",
+            "mkdir_host": f"import os; os.mkdir({str(tmp_path / 'evil_dir')!r})",
+            "rmdir_host": f"import os; os.rmdir({str(host_dir)!r})",
+        },
+        scadg,
+        "spec_1",
+    )
+    for name, res in blocked.items():
+        assert res.ok is False, f"Expected '{name}' to fail, got {res}"
+        expected_err = "AttributeError" if name == "z3_pyapi" else "PermissionError"
+        assert expected_err in (res.error or ""), f"Unexpected error for {name}: {res.error}"
+    assert host_file.read_text(encoding="utf-8") == "keep"
+    assert host_dir.exists()
+
+    # _force_cleanup_dir skips symlinks and chmods restricted dirs before rmtree
+    outside_ro = tmp_path / "outside_ro.txt"
+    outside_ro.write_text("ro", encoding="utf-8")
+    os.chmod(outside_ro, 0o444)
+    dirty = tmp_path / "dirty_sbx"
+    locked_sub = dirty / "locked"
+    locked_sub.mkdir(parents=True)
+    (locked_sub / "inner.txt").write_text("x", encoding="utf-8")
+    os.symlink(outside_ro, dirty / "ext_link")
+    os.chmod(locked_sub, 0o000)
+    _force_cleanup_dir(dirty)
+    assert not dirty.exists()
+    assert (outside_ro.stat().st_mode & 0o777) == 0o444
+
+
+@pytest.mark.asyncio
+async def test_web_tools_shorthand_ipv4_extended_ip_blocks_and_host_header() -> None:
+    scadg = FakeSCADG("run_ssrf_ext")
+    web = WebTools(
+        enabled=True,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text="ok")),
+    )
+    for url in (
+        "http://127.1/admin",
+        "http://2130706433/admin",
+        "http://0x7f000001/admin",
+        "http://224.0.0.1/mcast",
+        "http://240.0.0.1/reserved",
+        "http://0.0.0.0/unspec",
+        "http://[64:ff9b::127.0.0.1]/nat64",
+    ):
+        with pytest.raises(PermissionError, match="SSRF"):
+            await web.web_fetch(url, scadg)
+
+    _, h_cred_port, _ = WebTools._pin_url_to_ip(
+        "https://user:secret@example.com:8443/path", "93.184.216.34"
+    )
+    assert h_cred_port == {"Host": "example.com:8443"}
+    _, h_cred, _ = WebTools._pin_url_to_ip("https://user:secret@example.com/path", "93.184.216.34")
+    assert h_cred == {"Host": "example.com"}
+
+
+def test_workspace_sync_read_file_without_running_loop(tmp_path: Path) -> None:
+    from chain_of_command.graph.scadg import SCADGEngine
+    from chain_of_command.graph.store import RunStore
+
+    ws_dir = tmp_path / "ws_sync"
+    ws_dir.mkdir()
+    (ws_dir / "data.txt").write_text("alpha=1\n", encoding="utf-8")
+
+    store = RunStore(tmp_path / "sync_read.db")
+    try:
+        scadg = SCADGEngine("run_sync_read", store=store)
+        ws = WorkspaceTools(ws_dir, scadg)
+        ev, excerpt = ws.read_file("data.txt")
+        assert excerpt == "alpha=1"
+        loaded = store.load_graph_snapshot("run_sync_read")
+        assert loaded is not None and any(n.id == ev.id for n in loaded.evidence)
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_mode_preserve_atomic_applied_and_search_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chain_of_command.tools import workspace as ws_mod
+
+    ws_dir = tmp_path / "ws_limits"
+    ws_dir.mkdir()
+    script = ws_dir / "run.sh"
+    script.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
+    os.chmod(script, 0o755)
+    second = ws_dir / "b.txt"
+    second.write_text("orig_b\n", encoding="utf-8")
+
+    # Ignored dirs, binary files, and oversized (>5MiB) files are skipped by search_files
+    for ignored in ("node_modules", ".coc", "dist", "build"):
+        d = ws_dir / ignored
+        d.mkdir()
+        (d / "hit.txt").write_text("NEEDLE\n", encoding="utf-8")
+    (ws_dir / "bin.dat").write_bytes(b"NEEDLE\x00binary")
+    (ws_dir / "huge.txt").write_bytes(b"NEEDLE\n" + (b"x" * (5 * 1024 * 1024 + 16)))
+    (ws_dir / "good.txt").write_text("NEEDLE_OK\n", encoding="utf-8")
+
+    scadg = FakeSCADG("run_ws_limits")
+    store = FakeRunStore()
+    ws = WorkspaceTools(ws_dir, scadg, run_id="run_ws_limits")
+    assert ws.search_files("NEEDLE") == ["good.txt:1:NEEDLE_OK"]
+
+    # Partial failure during apply_run_patches rolls back disk AND keeps applied=False
+    ws.stage_file_edit("spec_1", "run.sh", "#!/bin/sh\necho new\n")
+    ws.stage_file_edit("spec_1", "b.txt", "new_b\n")
+    real_atomic = ws_mod._atomic_write_text
+    calls = 0
+
+    def _fail_second(target: Path, content: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("disk full")
+        real_atomic(target, content)
+
+    monkeypatch.setattr(ws_mod, "_atomic_write_text", _fail_second)
+    with pytest.raises(OSError, match="disk full"):
+        await ws.apply_run_patches("run_ws_limits", store)
+    assert all(not p.applied for p in ws.staged_patches)
+    assert script.read_text(encoding="utf-8") == "#!/bin/sh\necho old\n"
+
+    # Successful apply preserves executable mode on run.sh
+    monkeypatch.setattr(ws_mod, "_atomic_write_text", real_atomic)
+    applied = await ws.apply_run_patches("run_ws_limits", store)
+    assert set(applied) == {"run.sh", "b.txt"}
+    assert all(p.applied for p in ws.staged_patches)
+    assert (script.stat().st_mode & 0o777) == 0o755

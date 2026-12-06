@@ -10,10 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 import random
-import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -24,6 +24,8 @@ from starlette.staticfiles import StaticFiles
 from chain_of_command.contracts import ComparatorProtocol, RunStoreProtocol
 from chain_of_command.graph.models import ComparisonReport, GraphSnapshot, ProseAuditMetrics
 from chain_of_command.observatory._shared import (
+    ASSUMPTION_MARKER_RE,
+    GAP_MARKER_RE,
     LightweightProseMatcher,
     build_patch_diffs,
     compute_prompt_hash,
@@ -49,15 +51,71 @@ _FAVICON_SVG = (
     "</svg>"
 )
 
-_ASSUMPTION_RE = re.compile(
-    r"(?:\[(?:EXPLICIT_)?ASSUMPTION\]|\[CONDITIONAL(?:_BRANCH)?\]|"
-    r"\b(?:assumed|assuming|explicit\s+assumption|sensitivity\s+threshold|conditional\s+on)\b)",
-    re.IGNORECASE,
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_ACTIVE_STATES: frozenset[str] = frozenset(
+    {"PENDING", "PLANNING", "RUNNING", "AUDITING", "SYNTHESIZING"}
 )
-_GAP_RE = re.compile(
-    r"(?:\[KNOWLEDGE_GAP\]|\b(?:knowledge\s+gap|missing\s+(?:fact|data)|unverifiable|cannot\s+verify)\b)",
-    re.IGNORECASE,
-)
+_TERMINAL_STATES: frozenset[str] = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
+
+
+def _check_mutation_request(
+    request: Request,
+    *,
+    require_json: bool = False,
+) -> JSONResponse | None:
+    """Enforce loopback Host, same-origin Origin, and optional JSON Content-Type on mutations."""
+    host_header = (request.headers.get("host") or "").strip().lower()
+    if not host_header or "@" in host_header or "/" in host_header:
+        return JSONResponse({"error": "Forbidden Host header."}, status_code=403)
+    try:
+        parsed_host = urlsplit(f"//{host_header}")
+        host_name = (parsed_host.hostname or "").lower()
+        req_scheme = (request.url.scheme or "http").lower()
+        host_port = parsed_host.port or (443 if req_scheme == "https" else 80)
+    except ValueError:
+        return JSONResponse({"error": "Invalid Host header."}, status_code=403)
+
+    if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+        return JSONResponse({"error": "Cross-site request forbidden."}, status_code=403)
+
+    origin = (request.headers.get("origin") or "").strip()
+    allowed_hosts = _LOOPBACK_HOSTS | ({"testserver"} if not origin else set())
+    if host_name not in allowed_hosts:
+        return JSONResponse(
+            {"error": "Non-loopback Host forbidden for state-changing requests."},
+            status_code=403,
+        )
+
+    if origin:
+        try:
+            parsed_origin = urlsplit(origin)
+            orig_scheme = parsed_origin.scheme.lower()
+            orig_host = (parsed_origin.hostname or "").lower()
+            orig_port = parsed_origin.port or (443 if orig_scheme == "https" else 80)
+        except ValueError:
+            return JSONResponse({"error": "Invalid Origin header."}, status_code=403)
+        if (
+            orig_scheme not in {"http", "https"}
+            or parsed_origin.username is not None
+            or parsed_origin.password is not None
+            or orig_scheme != req_scheme
+            or orig_host not in _LOOPBACK_HOSTS
+            or orig_host != host_name
+            or orig_port != host_port
+        ):
+            return JSONResponse(
+                {"error": "Origin mismatch forbidden for state-changing requests."},
+                status_code=403,
+            )
+
+    if require_json:
+        content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            return JSONResponse(
+                {"error": "Content-Type must be application/json."},
+                status_code=415,
+            )
+    return None
 
 
 def _compute_latency(status: Any) -> float:
@@ -98,8 +156,8 @@ class _ReadOnlyFallbackComparator:
         )
         return ProseAuditMetrics(
             **stats,
-            assumption_markers=len(_ASSUMPTION_RE.findall(output_text)),
-            gap_markers=len(_GAP_RE.findall(output_text)),
+            assumption_markers=len(ASSUMPTION_MARKER_RE.findall(output_text)),
+            gap_markers=len(GAP_MARKER_RE.findall(output_text)),
         )
 
     def compare_runs(
@@ -173,11 +231,15 @@ def create_observatory_app(
         )
 
     async def list_runs(_request: Request) -> Response:
-        raw_runs = store.list_runs(limit=100)
+        bulk_fn = getattr(store, "list_runs_with_prompts", None)
+        if callable(bulk_fn):
+            bulk_rows: Any = bulk_fn(limit=100)
+            rows: list[tuple[Any, str]] = [(r, str(p or "")) for r, p in bulk_rows]
+        else:
+            rows = [(r, read_store_prompt(store, r.run_id)) for r in store.list_runs(limit=100)]
         enriched: list[dict[str, Any]] = []
-        for r in raw_runs:
+        for r, prompt in rows:
             item = r.model_dump(mode="json")
-            prompt = read_store_prompt(store, r.run_id)
             item["prompt_preview"] = extract_prompt_preview(prompt) if prompt else ""
             item["prompt_hash"] = compute_prompt_hash(prompt) if prompt else ""
             item["latency_sec"] = _compute_latency(r)
@@ -236,6 +298,9 @@ def create_observatory_app(
         )
 
     async def launch_run(request: Request) -> Response:
+        guard = _check_mutation_request(request, require_json=True)
+        if guard is not None:
+            return guard
         if run_launcher is None:
             return JSONResponse(
                 {
@@ -282,6 +347,9 @@ def create_observatory_app(
         return JSONResponse(launched, status_code=202)
 
     async def cancel_run(request: Request) -> Response:
+        guard = _check_mutation_request(request)
+        if guard is not None:
+            return guard
         if run_canceller is None:
             return JSONResponse(
                 {
@@ -303,31 +371,87 @@ def create_observatory_app(
             return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
         return JSONResponse(res, status_code=200)
 
-    async def stream_run(request: Request) -> Response:
+    async def delete_run(request: Request) -> Response:
+        guard = _check_mutation_request(request)
+        if guard is not None:
+            return guard
         run_id = str(request.path_params["run_id"])
         status = store.get_run_status(run_id)
         snapshot = store.load_graph_snapshot(run_id)
         if status is None and snapshot is None:
+            return JSONResponse({"error": f"Run '{run_id}' not found."}, status_code=404)
+
+        if status is not None and str(status.state).upper() in _ACTIVE_STATES:
+            if run_canceller is None:
+                return JSONResponse(
+                    {"error": f"Run '{run_id}' is active; cancel it before deleting."},
+                    status_code=409,
+                )
+            try:
+                cancel_res = await run_canceller(run_id)
+            except KeyError:
+                cancel_res = {}
+            except Exception as exc:
+                return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+            latest = store.get_run_status(run_id)
+            if (
+                cancel_res.get("cancelled") is False
+                and latest is not None
+                and str(latest.state).upper() in _ACTIVE_STATES
+            ):
+                return JSONResponse(
+                    {
+                        "error": (
+                            f"Run '{run_id}' is still active ({latest.state}); "
+                            "cannot delete while live execution is shutting down."
+                        )
+                    },
+                    status_code=409,
+                )
+
+        delete_fn = getattr(store, "delete_run", None)
+        if not callable(delete_fn):
+            return JSONResponse(
+                {"error": "RunStore does not support deleting runs."},
+                status_code=501,
+            )
+        deleted = bool(delete_fn(run_id))
+        return JSONResponse({"run_id": run_id, "deleted": deleted}, status_code=200)
+
+    async def stream_run(request: Request) -> Response:
+        run_id = str(request.path_params["run_id"])
+        if store.get_run_status(run_id) is None and store.load_graph_snapshot(run_id) is None:
             return JSONResponse({"error": f"Run '{run_id}' not found"}, status_code=404)
 
         once_param = request.query_params.get("once")
         max_events_raw = request.query_params.get("max_events")
         max_events = int(max_events_raw) if max_events_raw and max_events_raw.isdigit() else None
-        queue = store.subscribe(run_id)
 
         async def _event_stream() -> AsyncIterator[bytes]:
             sent_count = 0
+            queue: asyncio.Queue[dict[str, Any]] | None = None
             try:
+                queue = store.subscribe(run_id)
+                cur_status = store.get_run_status(run_id)
+                cur_snapshot = store.load_graph_snapshot(run_id)
                 init_payload = {
                     "type": "snapshot_sync",
                     "payload": {
                         "run_id": run_id,
-                        "status": status.model_dump(mode="json") if status is not None else None,
-                        "snapshot_version": snapshot.version if snapshot is not None else 0,
+                        "status": cur_status.model_dump(mode="json")
+                        if cur_status is not None
+                        else None,
+                        "snapshot_version": cur_snapshot.version if cur_snapshot is not None else 0,
                     },
                 }
                 yield f"event: snapshot_sync\ndata: {json.dumps(init_payload)}\n\n".encode()
                 if once_param == "1":
+                    return
+                if (
+                    max_events is None
+                    and cur_status is not None
+                    and str(cur_status.state).upper() in _TERMINAL_STATES
+                ):
                     return
 
                 while True:
@@ -353,9 +477,10 @@ def create_observatory_app(
             except asyncio.CancelledError:
                 return
             finally:
-                unsub = getattr(store, "unsubscribe", None)
-                if callable(unsub):
-                    unsub(run_id, queue)
+                if queue is not None:
+                    unsub = getattr(store, "unsubscribe", None)
+                    if callable(unsub):
+                        unsub(run_id, queue)
 
         return StreamingResponse(
             _event_stream(),
@@ -437,6 +562,7 @@ def create_observatory_app(
         Route("/api/runs", endpoint=list_runs, methods=["GET"]),
         Route("/api/runs/launch", endpoint=launch_run, methods=["POST"]),
         Route("/api/runs/{run_id}", endpoint=get_run_detail, methods=["GET"]),
+        Route("/api/runs/{run_id}", endpoint=delete_run, methods=["DELETE"]),
         Route("/api/runs/{run_id}/cancel", endpoint=cancel_run, methods=["POST"]),
         Route("/api/runs/{run_id}/stream", endpoint=stream_run, methods=["GET"]),
         Route("/api/compare", endpoint=compare_runs, methods=["GET"]),

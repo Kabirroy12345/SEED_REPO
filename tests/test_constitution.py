@@ -60,9 +60,14 @@ def test_standard_constants_and_strict_prose_exemption() -> None:
     assert is_universal_unit_constant(365.0, "days", "365 days")
     assert is_universal_unit_constant(100.0, "%", "100%")
     assert is_universal_unit_constant(24.0, "hours", "24 hours")
+    assert is_universal_unit_constant(24.0, "hours/day", "24 hours/day")
+    assert is_universal_unit_constant(86400.0, "seconds/day", "86400 seconds/day")
+    assert is_universal_unit_constant(1024.0, "", "1024")
+    assert is_universal_unit_constant(3600.0, "", "3,600")
     assert is_universal_unit_constant(1.96, "z", "z=1.96")
 
     # Arbitrary empirical measurements must NOT be falsely exempted
     assert not is_universal_unit_constant(24.0, "%", "24%")
+    assert not is_universal_unit_constant(24.0, "", "24")
     assert not is_universal_unit_constant(60.0, "ms", "60 ms")
     assert not is_universal_unit_constant(34.7, "%", "34.7%")

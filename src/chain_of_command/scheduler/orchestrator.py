@@ -26,25 +26,18 @@ from chain_of_command.graph.models import (
     RunResult,
     RunState,
     RunStatus,
+    TaskStatus,
 )
 from chain_of_command.graph.projector import PromptProjector
 from chain_of_command.graph.scadg import SCADGEngine
 from chain_of_command.llm.client import LLMClient
 from chain_of_command.messaging.bus import MessageBus
 from chain_of_command.scheduler.budget import BudgetGovernor
-from chain_of_command.scheduler.dag import DAGScheduler
+from chain_of_command.scheduler.dag import DAGScheduler, _emit_progress
 from chain_of_command.scheduler.loop_control import LoopController
 from chain_of_command.tools.sandbox import PythonSandbox
 from chain_of_command.tools.web_search import WebTools
 from chain_of_command.tools.workspace import WorkspaceTools
-
-
-async def _emit_progress(cb: ProgressCallback | None, progress: float, phase: str) -> None:
-    if cb is None:
-        return
-    res = cb(progress, phase)
-    if asyncio.iscoroutine(res):
-        await res
 
 
 class RunOrchestrator:
@@ -142,6 +135,19 @@ class RunOrchestrator:
             projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
             budget = BudgetGovernor(self._config.profile)
             lead = LeadArchitect(llm, projector, budget, self._config.profile)
+            self._store.append_event(
+                rid,
+                "planning_started",
+                {
+                    "mode": (
+                        "3-way MAKER consensus"
+                        if budget.allow_voting()
+                        else "single-pass Lead Architect"
+                    ),
+                    "workspace_files": len(workspace_listing or ()),
+                    "detail": "Extracting @P prompt facts, hard invariants, and DAG decomposability gate.",
+                },
+            )
 
             plan, static_prefix = await lead.plan_run(
                 prompt,
@@ -175,6 +181,12 @@ class RunOrchestrator:
                     "decomposable": plan.decomposable,
                     "task_count": len(plan.tasks),
                     "invariants": len(plan.global_invariants),
+                    "rationale": plan.decomposability_rationale,
+                    "tasks": [
+                        f"{t.task_id}: {t.title}"
+                        + (f" [after {','.join(t.depends_on)}]" if t.depends_on else "")
+                        for t in plan.tasks
+                    ],
                 },
             )
 
@@ -222,7 +234,14 @@ class RunOrchestrator:
             )
 
             status = status.model_copy(
-                update={"state": RunState.RUNNING, "progress": 0.15, "phase": "executing_dag"}
+                update={
+                    "state": RunState.RUNNING,
+                    "progress": 0.15,
+                    "phase": "executing_dag",
+                    "llm_calls": budget.calls_used,
+                    "input_tokens": budget.tokens_in,
+                    "output_tokens": budget.tokens_out,
+                }
             )
             self._store.update_run_status(status)
             await _emit_progress(progress_cb, 0.15, "executing_dag")
@@ -243,7 +262,36 @@ class RunOrchestrator:
                 profile=self._config.profile,
                 run_id=rid,
             )
-            await scheduler.run(plan, static_prefix, progress_cb=progress_cb)
+
+            async def _on_dag_progress(prog: float, phase: str) -> None:
+                nonlocal status
+                status = status.model_copy(
+                    update={
+                        "state": RunState.AUDITING
+                        if phase.endswith(":auditing")
+                        else RunState.RUNNING,
+                        "progress": max(status.progress, prog),
+                        "phase": phase,
+                        "llm_calls": budget.calls_used,
+                        "input_tokens": budget.tokens_in,
+                        "output_tokens": budget.tokens_out,
+                    }
+                )
+                await asyncio.to_thread(self._store.update_run_status, status)
+                await _emit_progress(progress_cb, prog, phase)
+
+            final_tasks = await scheduler.run(plan, static_prefix, progress_cb=_on_dag_progress)
+
+            verified_agents = {
+                t.assigned_agent for t in final_tasks if t.status == TaskStatus.VERIFIED
+            }
+            unverified_patch_agents = {
+                p.agent_id for p in active_ws.staged_patches if p.agent_id not in verified_agents
+            }
+            if unverified_patch_agents:
+                for agent_id in unverified_patch_agents:
+                    active_ws.restore_agent_staged_patches(agent_id, [])
+                await scadg.sync_patches(active_ws.staged_patches)
 
             applied_patches: list[str] = []
             if apply_patches and active_ws.staged_patches:

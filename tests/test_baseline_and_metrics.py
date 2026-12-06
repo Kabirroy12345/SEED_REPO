@@ -445,3 +445,114 @@ async def test_baseline_retries_empty_response_and_handles_tool_calls_batch(tmp_
         )
     finally:
         store.close()
+
+
+def test_scrub_blind_output_and_unscaled_non_currency_table_matching() -> None:
+    import chain_of_command.eval as eval_pkg
+    import chain_of_command.eval.metrics as metrics_mod
+    from chain_of_command.observatory._shared import scrub_blind_output
+
+    assert not hasattr(eval_pkg, "load_run_final_answer")
+    assert not hasattr(metrics_mod, "load_run_final_answer")
+
+    raw = (
+        "agent_1 confirmed 117.1875 MiB/min [SOURCE_VERIFIED] (E_sbx_9f2a, F_T1_1), "
+        "C_T1_2, E_file_1_ab12, E_web_77, D_1, K_budget. "
+        "[PARAMETRIC_VERIFIED] [PARAMETRIC_PROPOSED] [CONDITIONAL_ON A_1] [CONDITIONAL_BRANCH]"
+    )
+    scrubbed = scrub_blind_output(raw)
+    assert "117.1875 MiB/min" in scrubbed
+    for leaked in (
+        "agent_1",
+        "E_sbx_9f2a",
+        "F_T1_1",
+        "C_T1_2",
+        "E_file_1_ab12",
+        "E_web_77",
+        "D_1",
+        "K_budget",
+        "SOURCE_VERIFIED",
+        "PARAMETRIC_VERIFIED",
+        "PARAMETRIC_PROPOSED",
+        "CONDITIONAL_ON",
+        "CONDITIONAL_BRANCH",
+        ",.",
+    ):
+        assert leaked not in scrubbed
+
+    comp = SymmetricComparator()
+    prompt = "WAL throughput is 117.1875 MiB/min under a $1.2M budget."
+    ok_metrics = comp.analyze_prose(
+        prompt,
+        "| Metric | Value |\n|---|---|\n| WAL (MiB/min) | 117.1875 |\n",
+        [],
+        run_id="t_tbl",
+    )
+    assert ok_metrics.unbacked_figures_count == 0
+
+    bad_currency = comp.analyze_prose(prompt, "Budget is $1.2 total.", [], run_id="t_cur")
+    assert bad_currency.unbacked_figures == ["$1.2"]
+
+
+@pytest.mark.asyncio
+async def test_baseline_extract_tool_calls_whitelist_nested_json_args_and_empty_turn_cap(
+    tmp_path: Path,
+) -> None:
+    # Whitelist rejects non-tool JSON objects with "name", unwraps nested function + JSON string args
+    assert SingleAgentBaseline._extract_tool_calls({"name": "Project Alpha", "score": 9}) == []
+    assert SingleAgentBaseline._extract_tool_calls({"tool": "rm_rf", "args": {}}) == []
+    nested = {
+        "tool_calls": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "python_sandbox",
+                    "arguments": '{"code": "print(3 * 3)"}',
+                },
+            }
+        ]
+    }
+    assert SingleAgentBaseline._extract_tool_calls(nested) == [
+        ("python_sandbox", {"code": "print(3 * 3)"})
+    ]
+
+    # Empty retries count against turn so llm_calls never exceeds max_turns
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "empty_cap.db")
+    try:
+        llm = FakeLLMClient(["", "", "", ""])
+        baseline = SingleAgentBaseline(cfg, store, llm_client=llm, max_turns=2)
+        res = await baseline.run("Empty response stress test", run_id="base_empty_cap")
+        assert res.status.llm_calls == 2
+        assert len(llm.calls) == 2
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_baseline_retries_malformed_tool_json_and_synthesizer_dedupes_repeat(
+    tmp_path: Path,
+) -> None:
+    from chain_of_command.agents.synthesizer import _dedupe_repeated_pass
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "malformed_retry.db")
+    try:
+        malformed = '{"tool": "python_sandbox", "args": {"code": "print(\n1+1)"}}'
+        llm = FakeLLMClient([malformed, '{"final_answer": "Verified summary complete."}'])
+        baseline = SingleAgentBaseline(cfg, store, llm_client=llm, max_turns=4)
+        res = await baseline.run("Evaluate worker config", run_id="base_malformed_retry")
+        assert res.final_answer == "Verified summary complete."
+        assert res.status.llm_calls == 2
+    finally:
+        store.close()
+
+    duplicated = (
+        "## Worker Configuration Evaluation\n\n"
+        "The configured pool handles steady load cleanly across four active workers "
+        "once memory stays bounded and assumptions remain inferred.## Worker Configuration Evaluation\n\n"
+        "The configured pool handles steady load cleanly across four active workers..."
+    )
+    deduped = _dedupe_repeated_pass(duplicated)
+    assert deduped.count("## Worker Configuration Evaluation") == 1
+    assert deduped.endswith("assumptions remain inferred.")

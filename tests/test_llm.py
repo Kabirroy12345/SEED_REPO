@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 import pytest
 
-from chain_of_command.config import ModelEndpointConfig
+from chain_of_command.config import ModelEndpointConfig, ProviderName
 from chain_of_command.contracts import LLMClientProtocol
 from chain_of_command.graph.models import (
     ClaimNode,
@@ -678,6 +678,14 @@ def test_audit_fixes_parser_trailing_prose_stray_brace_and_hesitation_precision(
         )
     ]
     assert scan_thought_hesitation(thinking, claims) == []
+    # Schema meta-planning phrasing must not flag verified claims either
+    assert (
+        scan_thought_hesitation(
+            "Maybe I should note that server cost is $500? Decisions: maybe a decision on $500.",
+            claims,
+        )
+        == []
+    )
 
 
 async def test_audit2_client_anthropic_alternation_empty_repair_gemini_system_only_and_retry_after() -> (
@@ -947,10 +955,143 @@ async def test_nvidia_nim_thinking_off_and_length_truncated_json_repair() -> Non
         )
 
     assert len(seen_payloads) == 2
-    assert "chat_template_kwargs" not in seen_payloads[0]
+    assert seen_payloads[0]["chat_template_kwargs"] == {
+        "enable_thinking": True,
+        "reasoning_budget": 256,
+    }
+    assert seen_payloads[0]["response_format"] == {"type": "json_object"}
     assert seen_payloads[1]["chat_template_kwargs"] == {"enable_thinking": False}
     assert seen_payloads[1]["max_tokens"] == 3072
     assert seen_payloads[1]["response_format"] == {"type": "json_object"}
     assert parsed.payload == {"decomposable": True, "tasks": [{"task_id": "T1"}]}
     assert parsed.thinking is not None and "length cap" in parsed.thinking
     assert resp.output_tokens == 2600
+
+
+async def test_parser_truncated_nested_json_inner_backticks_and_max_tokens_repair() -> None:
+    # 1. Truncated outer JSON with closed nested object must fail (not return inner dict),
+    #    even when preceded by an earlier valid fenced block.
+    trunc_fenced = extract_thought_and_payload(
+        LLMResponse(
+            text=(
+                '```json\n{"example": 1}\n```\n'
+                '```json\n{"draft_text": "hi", "delta": {"figures": [{"id": "F1"}, {"id": "F2"'
+            )
+        )
+    )
+    assert trunc_fenced.payload is None
+    assert trunc_fenced.parse_error is not None
+
+    trunc_raw = extract_thought_and_payload(
+        LLMResponse(text='{"draft_text": "hi", "delta": {"figures": [{"id": "F1"}')
+    )
+    assert trunc_raw.payload is None
+    assert trunc_raw.parse_error is not None
+
+    # 2. Fenced JSON containing inner triple backticks inside a string recovers full outer dict.
+    inner_bt = extract_thought_and_payload(
+        LLMResponse(
+            text=(
+                "```json\n"
+                '{"draft_text": "Example:\\n```python\\nprint(1)\\n```\\nDone.", "ok": true}\n'
+                "```"
+            )
+        )
+    )
+    assert inner_bt.parse_error is None
+    assert inner_bt.payload == {
+        "draft_text": "Example:\n```python\nprint(1)\n```\nDone.",
+        "ok": True,
+    }
+
+    # 3. Gemini MAX_TOKENS & Anthropic max_tokens expand repair token budget on empty output.
+    cases: tuple[tuple[ProviderName, str, dict[str, Any], tuple[str, ...]], ...] = (
+        (
+            "gemini",
+            "gemini-2.5-flash",
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": "thinking...", "thought": True}]},
+                        "finishReason": "MAX_TOKENS",
+                    }
+                ]
+            },
+            ("generationConfig", "maxOutputTokens"),
+        ),
+        (
+            "anthropic",
+            "claude-sonnet-4-5",
+            {
+                "content": [{"type": "thinking", "thinking": "thinking..."}],
+                "stop_reason": "max_tokens",
+            },
+            ("max_tokens",),
+        ),
+    )
+    for provider, model, first_resp, token_key in cases:
+        seen: list[dict[str, Any]] = []
+
+        def _handler(
+            request: httpx.Request,
+            *,
+            p: str = provider,
+            first: dict[str, Any] = first_resp,
+            store_seen: list[dict[str, Any]] = seen,
+        ) -> httpx.Response:
+            store_seen.append(json.loads(request.content.decode()))
+            if len(store_seen) == 1:
+                return httpx.Response(200, json=first)
+            if p == "gemini":
+                return httpx.Response(
+                    200,
+                    json={"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]},
+                )
+            return httpx.Response(200, json={"content": [{"type": "text", "text": '{"ok": true}'}]})
+
+        async with LLMClient(
+            ModelEndpointConfig(provider=provider, model=model, api_key="k"),
+            transport=_mock_transport(_handler),
+        ) as client:
+            _, parsed = await client.complete_json_with_repair(
+                [{"role": "user", "content": "Solve"}],
+                max_tokens=2048,
+            )
+        assert parsed.payload == {"ok": True}
+        repair_body = seen[1]
+        for k in token_key:
+            repair_body = repair_body[k]
+        assert repair_body == 3072
+
+    # 4. Partial truncated JSON on length limit also gets expanded repair token budget (3072).
+    partial_seen: list[dict[str, Any]] = []
+
+    def _partial_handler(request: httpx.Request) -> httpx.Response:
+        partial_seen.append(json.loads(request.content.decode()))
+        if len(partial_seen) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": '{"draft_text": "partial'},
+                            "finish_reason": "length",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": '{"ok": true}'}}]},
+        )
+
+    async with LLMClient(
+        ModelEndpointConfig(provider="openai", model="gpt-4o", api_key="k"),
+        transport=_mock_transport(_partial_handler),
+    ) as partial_client:
+        _, partial_parsed = await partial_client.complete_json_with_repair(
+            [{"role": "user", "content": "Solve"}],
+            max_tokens=2048,
+        )
+    assert partial_parsed.payload == {"ok": True}
+    assert partial_seen[1]["max_tokens"] == 3072

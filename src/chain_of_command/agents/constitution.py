@@ -77,6 +77,7 @@ STANDARD_CONSTANTS: dict[str, float] = {
     "si_giga": 1_000_000_000.0,
     "binary_kibi": 1024.0,
     "binary_mebi": 1_048_576.0,
+    "binary_gibi": 1_073_741_824.0,
     "bits_per_byte": 8.0,
     # Mathematical & geometric constants
     "pi": math.pi,
@@ -101,25 +102,111 @@ STANDARD_CONSTANTS: dict[str, float] = {
 _UNIVERSAL_UNIT_PAIRS: tuple[tuple[float, frozenset[str]], ...] = (
     (
         60.0,
-        frozenset({"s", "sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes"}),
+        frozenset(
+            {
+                "s",
+                "sec",
+                "secs",
+                "second",
+                "seconds",
+                "min",
+                "mins",
+                "minute",
+                "minutes",
+                "s/min",
+                "sec/min",
+                "seconds/min",
+                "seconds/minute",
+                "min/h",
+                "min/hr",
+                "mins/hr",
+                "minutes/hr",
+                "minutes/hour",
+            }
+        ),
     ),
-    (24.0, frozenset({"h", "hr", "hrs", "hour", "hours"})),
-    (7.0, frozenset({"d", "day", "days"})),
-    (365.0, frozenset({"d", "day", "days"})),
-    (366.0, frozenset({"d", "day", "days"})),
-    (365.25, frozenset({"d", "day", "days"})),
-    (52.0, frozenset({"wk", "wks", "week", "weeks"})),
-    (12.0, frozenset({"mo", "mos", "month", "months"})),
-    (8760.0, frozenset({"h", "hr", "hrs", "hour", "hours"})),
-    (86400.0, frozenset({"s", "sec", "secs", "second", "seconds"})),
-    (3600.0, frozenset({"s", "sec", "secs", "second", "seconds"})),
-    (1024.0, frozenset({"b", "byte", "bytes", "kb", "mb", "gb"})),
-    (8.0, frozenset({"bit", "bits"})),
+    (
+        24.0,
+        frozenset(
+            {"h", "hr", "hrs", "hour", "hours", "h/d", "hr/d", "hr/day", "hrs/day", "hours/day"}
+        ),
+    ),
+    (7.0, frozenset({"d", "day", "days", "d/wk", "day/wk", "days/week"})),
+    (365.0, frozenset({"d", "day", "days", "days/yr", "days/year"})),
+    (366.0, frozenset({"d", "day", "days", "days/yr", "days/year"})),
+    (365.25, frozenset({"d", "day", "days", "days/yr", "days/year"})),
+    (52.0, frozenset({"wk", "wks", "week", "weeks", "wk/yr", "wks/yr", "weeks/year"})),
+    (12.0, frozenset({"mo", "mos", "month", "months", "mo/yr", "mos/yr", "months/year"})),
+    (8760.0, frozenset({"h", "hr", "hrs", "hour", "hours", "hr/yr", "hrs/yr", "hours/year"})),
+    (
+        86400.0,
+        frozenset(
+            {
+                "s",
+                "sec",
+                "secs",
+                "second",
+                "seconds",
+                "s/d",
+                "s/day",
+                "sec/day",
+                "secs/day",
+                "seconds/day",
+            }
+        ),
+    ),
+    (
+        3600.0,
+        frozenset(
+            {
+                "s",
+                "sec",
+                "secs",
+                "second",
+                "seconds",
+                "s/h",
+                "s/hr",
+                "sec/hr",
+                "secs/hr",
+                "seconds/hour",
+            }
+        ),
+    ),
+    (
+        1024.0,
+        frozenset(
+            {
+                "b",
+                "byte",
+                "bytes",
+                "kb",
+                "mb",
+                "gb",
+                "kib",
+                "mib",
+                "gib",
+                "bytes/kb",
+                "bytes/kib",
+                "kb/mb",
+                "kib/mib",
+                "mb/gb",
+                "mib/gib",
+            }
+        ),
+    ),
+    (1_048_576.0, frozenset({"b", "byte", "bytes", "mb", "mib", "bytes/mb", "bytes/mib"})),
+    (1_073_741_824.0, frozenset({"b", "byte", "bytes", "gb", "gib", "bytes/gb", "bytes/gib"})),
+    (8.0, frozenset({"bit", "bits", "bits/byte"})),
     (360.0, frozenset({"deg", "degree", "degrees", "°"})),
     (180.0, frozenset({"deg", "degree", "degrees", "°"})),
     (90.0, frozenset({"deg", "degree", "degrees", "°"})),
     (273.15, frozenset({"k", "kelvin"})),
     (9.80665, frozenset({"m/s2", "m/s^2"})),
+)
+
+
+_UNAMBIGUOUS_BARE_SCALES: frozenset[float] = frozenset(
+    {1024.0, 1_048_576.0, 1_073_741_824.0, 3600.0, 86400.0, 8760.0}
 )
 
 
@@ -150,7 +237,16 @@ def is_universal_unit_constant(value: float, unit: str = "", raw_text: str = "")
         math.isclose(value, z_val, rel_tol=1e-3, abs_tol=1e-4) for z_val in (1.645, 1.96, 2.576)
     ) and ("z" in raw_lower or norm_unit == "z"):
         return True
-    if math.isclose(value, math.pi, rel_tol=1e-3, abs_tol=1e-4):
+    if (
+        norm_unit == ""
+        and not any(ch in raw_lower for ch in ("$", "€", "£", "¥", "%"))
+        and (
+            math.isclose(value, math.pi, rel_tol=1e-3, abs_tol=1e-4)
+            or any(
+                math.isclose(value, s, rel_tol=1e-9, abs_tol=1e-9) for s in _UNAMBIGUOUS_BARE_SCALES
+            )
+        )
+    ):
         return True
 
     if norm_unit:

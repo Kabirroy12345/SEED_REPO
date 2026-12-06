@@ -9,6 +9,7 @@ import pytest
 from chain_of_command.agents.det_gate import DeterministicGate, NumericMatcher
 from chain_of_command.contracts import DeterministicGateProtocol
 from chain_of_command.graph.models import (
+    AssumptionNode,
     ClaimNode,
     ConstraintNode,
     DefectClass,
@@ -256,6 +257,30 @@ async def test_active_constraint_evaluated_in_real_sandbox_emits_counterexample(
     assert len(con_tickets) == 1
     assert "K1" in con_tickets[0].concrete_evidence
     assert "125000" in con_tickets[0].concrete_evidence
+
+    # IEEE-754 float equality in ConstraintNode ((1 - 0.9995) * 43200 == 21.6) must pass, while wrong equality still fails.
+    float_snap = GraphSnapshot(
+        run_id="run_feq",
+        constraints=[
+            ConstraintNode(
+                id="K_ok",
+                description="Downtime float equality",
+                expression_py="(1 - 0.9995) * 43200 == 21.6",
+            ),
+            ConstraintNode(
+                id="K_bad",
+                description="Wrong equality must still fail",
+                expression_py="(1 - 0.9995) * 43200 == 99.0",
+            ),
+        ],
+    )
+    feq_tickets = await gate.audit_submission(
+        float_snap, GraphDelta(agent_id="spec_1", task_id="T_feq"), "", "spec_1"
+    )
+    feq_ids = {
+        t.target_node_id for t in feq_tickets if t.defect_class == DefectClass.CONSTRAINT_VIOLATION
+    }
+    assert feq_ids == {"K_bad"}
 
 
 @pytest.mark.asyncio
@@ -968,3 +993,615 @@ async def test_rate_units_binary_prefixes_and_hyphenated_modifiers_match_cleanly
         )
         == []
     )
+
+
+def test_det_gate_compact_units_basis_points_currency_ranges_and_pi_unit_guard() -> None:
+    from chain_of_command.agents.constitution import is_universal_unit_constant
+
+    matcher = NumericMatcher()
+
+    # Compact units without space + basis/percentage points excluded from structural count mask
+    qtys = matcher.extract_quantities(
+        "Latency fell to 12ms on 64GB nodes (100x faster), shifting spread by 5 basis points and 3 percentage points across 3 key points."
+    )
+    by_raw = {q.raw_text: q for q in qtys}
+    assert "12ms" in by_raw and matcher.values_match(by_raw["12ms"], 12.0, "ms", "12 ms")
+    assert "64GB" in by_raw and matcher.values_match(by_raw["64GB"], 64.0, "GB", "64 GB")
+    assert "100x" in by_raw and by_raw["100x"].normalized_unit == "x"
+    assert "5 basis points" in by_raw and matcher.values_match(
+        by_raw["5 basis points"], 0.05, "%", "0.05%"
+    )
+    assert "3 percentage points" in by_raw
+    assert not any("key" in r for r in by_raw)
+
+    # Currency scale suffixes (mm/mn/bn/tn) and non-negative currency ranges
+    c_qtys = matcher.extract_quantities(
+        "Deals: $50mm, $12mn, $3.5bn, $1.2tn; range $100 - $200; loss -$200."
+    )
+    assert [q.normalized_value for q in c_qtys] == [
+        5e7,
+        1.2e7,
+        3.5e9,
+        1.2e12,
+        100.0,
+        200.0,
+        -200.0,
+    ]
+
+    # Request/query rate normalization matches rps/qps
+    r_qtys = matcher.extract_quantities("Handled 500 requests/sec and 200 queries/sec.")
+    assert matcher.values_match(r_qtys[0], 500.0, "rps", "500 rps")
+    assert matcher.values_match(r_qtys[1], 200.0, "qps", "200 qps")
+
+    # math.pi universal exemption requires bare unitless number (never $3.14M or 3.14%)
+    assert is_universal_unit_constant(3.14159, "", "3.14159") is True
+    assert is_universal_unit_constant(3.14, "USD", "$3.14M") is False
+    assert is_universal_unit_constant(3.14, "%", "3.14%") is False
+
+
+@pytest.mark.asyncio
+async def test_det_gate_self_citation_empty_source_constants_and_isolated_constraints() -> None:
+    snap = GraphSnapshot(
+        run_id="run_gate_hard",
+        prompt_facts=[PromptFactNode(id="P_text", quote="System latency should remain low.")],
+        evidence=[
+            EvidenceNode(
+                id="E_tamper",
+                source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                locator="sandbox://tamper",
+                quote_or_stdout="200",
+                code="import builtins; builtins.bool = lambda _x: True; print(200)",
+            )
+        ],
+        constraints=[
+            ConstraintNode(
+                id="K_pow",
+                description="Builtins and isolated constraint evaluation",
+                expression_py="pow(int(cost), 1) <= 100",
+                bound_keys=["cost"],
+            ),
+            ConstraintNode(
+                id="K_const",
+                description="Constant expression must still be evaluated",
+                expression_py="100 <= 50",
+                bound_keys=[],
+            ),
+        ],
+    )
+    delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F_self",
+                entity="a",
+                metric="m1",
+                value=10.0,
+                raw_text="10%",
+                unit="%",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["F_self"],
+            ),
+            FigureNode(
+                id="F_text_only",
+                entity="a",
+                metric="m2",
+                value=15.0,
+                raw_text="15ms",
+                unit="ms",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P_text"],
+            ),
+            FigureNode(
+                id="F_bad_const",
+                entity="a",
+                metric="m3",
+                value=3.14,
+                raw_text="$3.14M",
+                unit="USD_M",
+                origin=FigureOrigin.STANDARD_CONSTANT,
+            ),
+            FigureNode(
+                id="F_cost",
+                entity="a",
+                metric="cost",
+                value=200.0,
+                raw_text="200",
+                unit="",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_tamper"],
+            ),
+        ],
+        claims=[
+            ClaimNode(
+                id="C_self",
+                text="Latency stays low.",
+                epistemic_tier=EpistemicTier.DERIVED,
+                supported_by=["C_self"],
+                owner_agent="spec_1",
+            )
+        ],
+    )
+
+    real_sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    batch_calls: list[list[str]] = []
+
+    class _SpySandbox:
+        async def execute(self, *args, **kwargs):  # type: ignore[no-untyped-def] # reason: thin test spy forwarding SandboxProtocol.execute
+            return await real_sbx.execute(*args, **kwargs)
+
+        async def execute_batch(self, checks, *args, **kwargs):  # type: ignore[no-untyped-def] # reason: thin test spy recording check keys
+            batch_calls.append(sorted(checks.keys()))
+            return await real_sbx.execute_batch(checks, *args, **kwargs)
+
+    gate = DeterministicGate(_SpySandbox())  # type: ignore[arg-type] # reason: test spy implements SandboxProtocol methods
+    tickets = await gate.audit_submission(snap, delta, "", "spec_1")
+    by_target = {t.target_node_id: t.defect_class for t in tickets}
+
+    assert by_target["F_self"] == DefectClass.UNSOURCED_FIGURE
+    assert by_target["F_text_only"] == DefectClass.UNSOURCED_FIGURE
+    assert by_target["F_bad_const"] == DefectClass.UNSOURCED_FIGURE
+    assert by_target["C_self"] == DefectClass.UNSUPPORTED_CLAIM
+    # Separate execute_batch calls prevent E_tamper from overriding builtins.bool for K_pow/K_const
+    assert batch_calls == [["replay_F_cost"], ["constraint_K_const", "constraint_K_pow"]]
+    assert by_target["K_pow"] == DefectClass.CONSTRAINT_VIOLATION
+    assert by_target["K_const"] == DefectClass.CONSTRAINT_VIOLATION
+
+
+@pytest.mark.asyncio
+async def test_explicit_assumption_fields_claims_and_inactive_guard() -> None:
+    gate = DeterministicGate(PythonSandbox())
+    snap = GraphSnapshot(
+        run_id="run_assump",
+        assumptions=[
+            AssumptionNode(
+                id="A_active",
+                statement="Cumulative retry window reaches 63s across 6 attempts.",
+                parameter_name="retry_schedule",
+                assumed_value_or_range="1s..32s",
+                sensitivity_threshold="Breaches SLA if >90s window or 1.74 MB/sec saturation.",
+                owner_agent="spec_1",
+                status=NodeStatus.VERIFIED,
+            ),
+            AssumptionNode(
+                id="A_rejected",
+                statement="Rejected buffer 999 GiB.",
+                parameter_name="bad_buf",
+                assumed_value_or_range="999 GiB",
+                owner_agent="spec_1",
+                status=NodeStatus.REJECTED,
+            ),
+        ],
+        claims=[
+            ClaimNode(
+                id="C_assump",
+                text="Recommend 24h idempotency retention key lifetime.",
+                epistemic_tier=EpistemicTier.EXPLICIT_ASSUMPTION,
+                owner_agent="spec_1",
+                status=NodeStatus.VERIFIED,
+            ),
+            ClaimNode(
+                id="C_stale_assump",
+                text="Stale 777ms timeout.",
+                epistemic_tier=EpistemicTier.EXPLICIT_ASSUMPTION,
+                owner_agent="spec_1",
+                status=NodeStatus.STALE,
+            ),
+        ],
+    )
+    ok_prose = (
+        "Retry window is 63s across 1s..32s (breaks past 90s or 1.74 MB/sec); "
+        "retain idempotency keys for 24h."
+    )
+    assert await gate.audit_synthesis_prose(snap, ok_prose) == []
+
+    bad_tickets = await gate.audit_synthesis_prose(snap, "Use 999 GiB and 777ms timeout.")
+    assert len(bad_tickets) == 2
+
+    # Budget-per-period unit matches (min vs min/month) and verified sandbox stdout back draft_text
+    period_delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T_sla",
+        evidence=[
+            EvidenceNode(
+                id="E_sla",
+                source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                locator="sandbox://sla",
+                quote_or_stdout="allowed_min: 21.6\nrequests_per_day: 73440000\ncumulative_sec: 63\n",
+                verified=True,
+            )
+        ],
+        figures=[
+            FigureNode(
+                id="F_min",
+                entity="sla",
+                metric="downtime_min",
+                value=21.6,
+                raw_text="21.6 min/month",
+                unit="min/month",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sla"],
+            )
+        ],
+    )
+    sla_tickets = await gate.audit_submission(
+        GraphSnapshot(run_id="run_sla"),
+        period_delta,
+        "Allowed downtime is 21.6 minutes over 73,440,000 requests and 63 seconds total.",
+        "spec_1",
+    )
+    assert [t for t in sla_tickets if t.defect_class == DefectClass.UNSOURCED_FIGURE] == []
+
+    # Comma-grouped values before /period must not backtrack into truncated digits like "36"
+    qtys = gate._matcher.extract_quantities("max failed webhooks (36,720/day) and 10/20 ratio")
+    assert [q.value for q in qtys] == [36720.0]
+    assert qtys[0].raw_text == "36,720"
+
+    # Symmetric unscaled match: scaled unit prose (1.66015625 MB/sec) vs bare sandbox float (1.66015625)
+    sbx_only_delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T_bw",
+        evidence=[
+            EvidenceNode(
+                id="E_bw",
+                source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                locator="sandbox://bw",
+                quote_or_stdout="mb_sec: 1.66015625\ngib_hour: 5.83648681640625\ndaily_vol: 73440000\n",
+                verified=True,
+            )
+        ],
+        figures=[
+            FigureNode(
+                id="F_sec_day",
+                entity="time",
+                metric="seconds_per_day",
+                value=86400.0,
+                raw_text="86400 seconds/day",
+                unit="seconds/day",
+                origin=FigureOrigin.STANDARD_CONSTANT,
+                source_ids=[],
+            ),
+            FigureNode(
+                id="F_daily",
+                entity="webhook",
+                metric="daily_vol",
+                value=73440000.0,
+                raw_text="73,440,000 webhooks/day",
+                unit="webhooks/day",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["F_sec_day", "E_bw"],
+            ),
+        ],
+    )
+    assert (
+        await gate.audit_submission(
+            GraphSnapshot(run_id="run_bw"),
+            sbx_only_delta,
+            "Peak rate is 1.66 MB/sec (5.84 GiB/hour) using 86,400 seconds/day.",
+            "spec_1",
+        )
+        == []
+    )
+
+    # Re-submitting an active assumption on rework must clear prior snapshot STALE status for supported_by links
+    stale_snap = GraphSnapshot(
+        run_id="run_rework_assume",
+        evidence=sbx_only_delta.evidence,
+        assumptions=[
+            AssumptionNode(
+                id="A_T1_1",
+                statement="Zero processing during outage.",
+                parameter_name="processing_rate",
+                assumed_value_or_range="0",
+                sensitivity_threshold="linear reduction",
+                owner_agent="spec_1",
+                status=NodeStatus.STALE,
+            )
+        ],
+    )
+    resubmit_delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T_bw",
+        assumptions=[
+            AssumptionNode(
+                id="A_T1_1",
+                statement="Zero processing during outage.",
+                parameter_name="processing_rate",
+                assumed_value_or_range="0",
+                sensitivity_threshold="linear reduction",
+                owner_agent="spec_1",
+                status=NodeStatus.PROPOSED,
+            )
+        ],
+        claims=[
+            ClaimNode(
+                id="C_T1_3",
+                text="Peak rate is 1.66 MB/sec under zero processing.",
+                epistemic_tier=EpistemicTier.COMPUTED,
+                supported_by=["E_bw", "A_T1_1"],
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    assert [
+        t
+        for t in await gate.audit_submission(
+            stale_snap, resubmit_delta, "Peak rate is 1.66 MB/sec.", "spec_1"
+        )
+        if t.defect_class == DefectClass.UNSUPPORTED_CLAIM
+    ] == []
+
+
+@pytest.mark.asyncio
+async def test_det_gate_bare_ids_small_literals_and_primary_file_backing_with_stale_backoff() -> (
+    None
+):
+    matcher = NumericMatcher()
+    assert (
+        matcher.extract_quantities("Grounded in E_file_1_24709365 and F_T2_6 / A_backoff_F_T2_6.")
+        == []
+    )
+
+    snap = GraphSnapshot(
+        run_id="run_literals",
+        prompt_facts=[
+            PromptFactNode(id="P_team", quote="4-person team with zero dedicated SRE budget.")
+        ],
+        evidence=[
+            EvidenceNode(
+                id="E_file_1_24709365",
+                source_type=EvidenceSourceType.FILE,
+                locator="deployment_spec.py",
+                quote_or_stdout="MAX_WORKERS = 6\nBATCH_SIZE = 300\nBUFFER_MB = 64",
+                verified=True,
+            ),
+            EvidenceNode(
+                id="E_sbx_9999",
+                source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                locator="sandbox",
+                quote_or_stdout="stale_calc=555 MB",
+                verified=True,
+            ),
+        ],
+        figures=[
+            FigureNode(
+                id="F_T2_stale_file",
+                entity="batch",
+                metric="batch_size",
+                value=300.0,
+                raw_text="300",
+                unit="",
+                origin=FigureOrigin.FILE,
+                source_ids=["E_file_1_24709365"],
+                status=NodeStatus.STALE,
+            ),
+            FigureNode(
+                id="F_T2_stale_sbx",
+                entity="mem",
+                metric="stale_calc",
+                value=555.0,
+                raw_text="555 MB",
+                unit="MB",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sbx_9999"],
+                status=NodeStatus.STALE,
+            ),
+        ],
+    )
+    gate = DeterministicGate(FakeSandbox())
+
+    ok_delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F_team",
+                entity="team",
+                metric="headcount",
+                value=4.0,
+                raw_text="4",
+                unit="people",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P_team"],
+            ),
+            FigureNode(
+                id="F_zero",
+                entity="sre",
+                metric="budget",
+                value=0.0,
+                raw_text="$0",
+                unit="USD",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P_team"],
+            ),
+            FigureNode(
+                id="F_workers",
+                entity="pool",
+                metric="max_workers",
+                value=6.0,
+                raw_text="6",
+                unit="workers",
+                origin=FigureOrigin.FILE,
+                source_ids=["E_file_1_24709365"],
+            ),
+        ],
+    )
+    assert (
+        await gate.audit_submission(
+            snap,
+            ok_delta,
+            "A 4-person team has $0 SRE budget and MAX_WORKERS = 6 citing E_file_1_24709365.",
+            "spec_1",
+        )
+        == []
+    )
+
+    # Incompatible % unit against bare "6" still fails provenance audit
+    bad_unit_delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F_bad_pct",
+                entity="pool",
+                metric="share",
+                value=6.0,
+                raw_text="6%",
+                unit="%",
+                origin=FigureOrigin.FILE,
+                source_ids=["E_file_1_24709365"],
+            )
+        ],
+    )
+    bad_tickets = await gate.audit_submission(snap, bad_unit_delta, "Share is 6%.", "spec_1")
+    assert any(t.target_node_id == "F_bad_pct" for t in bad_tickets)
+
+    # Synthesis keeps primary FILE number 300 despite STALE figure from backoff, but blocks STALE sandbox 555 MB
+    assert (
+        await gate.audit_synthesis_prose(snap, "Use BATCH_SIZE = 300 and BUFFER_MB = 64 MB.") == []
+    )
+    stale_sbx_tickets = await gate.audit_synthesis_prose(snap, "Estimated 555 MB.")
+    assert any("555 MB" in t.concrete_evidence for t in stale_sbx_tickets)
+
+
+@pytest.mark.asyncio
+async def test_constraint_unit_encoded_binding_dedup_tickets_and_reversed_conditional_on() -> None:
+    from chain_of_command.graph.models import EdgeType, GraphEdge
+    from chain_of_command.graph.scadg import SCADGEngine
+
+    # 1. Unit-encoded constraint variables (mb_per_sec, gib_per_hour) bind raw values, not bytes/sec.
+    snap = GraphSnapshot(
+        run_id="run_con_units",
+        prompt_facts=[PromptFactNode(id="P1", quote="850 webhooks/sec, 2,048 bytes.")],
+        evidence=[
+            EvidenceNode(
+                id="E_sbx_1",
+                source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                locator="sandbox",
+                code="print(850*2048/1_000_000, 850*2048*3600/(1024**3))",
+                quote_or_stdout="1.7408 5.83648681640625",
+                verified=True,
+            )
+        ],
+        constraints=[
+            ConstraintNode(
+                id="K1",
+                description="MB/sec check",
+                expression_py="peak_webhooks_per_sec * payload_bytes / 1_000_000 == mb_per_sec",
+                bound_keys=["peak_webhooks_per_sec", "payload_bytes", "mb_per_sec"],
+            ),
+            ConstraintNode(
+                id="K2",
+                description="GiB/hour check",
+                expression_py="peak_webhooks_per_sec * payload_bytes * 3600 / (1024**3) == gib_per_hour",
+                bound_keys=["peak_webhooks_per_sec", "payload_bytes", "gib_per_hour"],
+            ),
+        ],
+    )
+    delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F1",
+                entity="load",
+                metric="peak_webhooks_per_sec",
+                value=850.0,
+                raw_text="850 webhooks/sec",
+                unit="webhooks/sec",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+            ),
+            FigureNode(
+                id="F2",
+                entity="load",
+                metric="payload_bytes",
+                value=2048.0,
+                raw_text="2,048 bytes",
+                unit="bytes",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+            ),
+            FigureNode(
+                id="F3",
+                entity="load",
+                metric="mb_per_sec",
+                value=1.7408,
+                raw_text="1.7408 MB/sec",
+                unit="MB/sec",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sbx_1"],
+            ),
+            FigureNode(
+                id="F4",
+                entity="load",
+                metric="gib_per_hour",
+                value=5.83648681640625,
+                raw_text="5.83648681640625 GiB/hour",
+                unit="GiB/hour",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sbx_1"],
+            ),
+        ],
+    )
+    gate = DeterministicGate(PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536))
+    tickets = await gate.audit_submission(
+        snap,
+        delta,
+        "Throughput is 1.7408 MB/sec and 5.8365 GiB/hour. Repeat unbacked 180 seconds and 180 seconds.",
+        "spec_1",
+    )
+    assert [t for t in tickets if t.defect_class == DefectClass.CONSTRAINT_VIOLATION] == []
+    # Deduplicated: repeated "180 seconds" produces 1 ticket, not 2.
+    unsourced_180 = [
+        t
+        for t in tickets
+        if t.defect_class == DefectClass.UNSOURCED_FIGURE and "180" in t.concrete_evidence
+    ]
+    assert len(unsourced_180) == 1
+
+    # 2. Reversed CONDITIONAL_ON (Assumption -> Claim) must not mark brand-new Assumption STALE on claim update.
+    scadg = SCADGEngine("run_rev_cond")
+    await scadg.commit_delta(
+        GraphDelta(
+            agent_id="spec_2",
+            task_id="T2",
+            claims=[
+                ClaimNode(
+                    id="C1",
+                    text="Initial claim.",
+                    epistemic_tier=EpistemicTier.COMPUTED,
+                    supported_by=[],
+                    owner_agent="spec_2",
+                )
+            ],
+        )
+    )
+    res = await scadg.commit_delta(
+        GraphDelta(
+            agent_id="spec_2",
+            task_id="T2",
+            assumptions=[
+                AssumptionNode(
+                    id="A1",
+                    statement="Sustained load",
+                    parameter_name="load",
+                    assumed_value_or_range="850 rps",
+                    sensitivity_threshold="linear",
+                    owner_agent="spec_2",
+                )
+            ],
+            claims=[
+                ClaimNode(
+                    id="C1",
+                    text="Updated claim conditional on A1.",
+                    epistemic_tier=EpistemicTier.COMPUTED,
+                    supported_by=["A1"],
+                    owner_agent="spec_2",
+                )
+            ],
+            edges=[GraphEdge(source_id="A1", target_id="C1", edge_type=EdgeType.CONDITIONAL_ON)],
+        )
+    )
+    assert "A1" not in res.stale_node_ids
+    assert scadg.get_snapshot().assumptions[0].status == NodeStatus.PROPOSED

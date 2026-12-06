@@ -188,10 +188,13 @@ class PromptProjector:
             raise ValueError("suffix_budget_tokens must be positive.")
 
         skill_doc = self._meta_skills.get(task.meta_skill, "").strip()
+        objective = task.objective.strip()
+        if len(objective) > 400:
+            objective = f"{objective[:376].rstrip()}... (see USER_PROMPT)"
         role_parts = [
             f"[DYNAMIC SUFFIX]\nTASK {task.task_id}: {task.title}",
             f"Assigned Agent: {task.assigned_agent}",
-            f"Objective: {task.objective}",
+            f"Objective: {objective}",
             f"Meta-Skill ({task.meta_skill}): {skill_doc}"
             if skill_doc
             else f"Meta-Skill: {task.meta_skill}",
@@ -363,6 +366,27 @@ class PromptProjector:
         else:
             sections.append("- (none)")
 
+        verified_evidence = [
+            ev
+            for ev in snapshot.evidence
+            if ev.verified
+            and ev.quote_or_stdout.strip()
+            and ev.source_type
+            in {
+                EvidenceSourceType.PYTHON_SANDBOX,
+                EvidenceSourceType.Z3_SOLVER,
+                EvidenceSourceType.FILE,
+                EvidenceSourceType.WEB_SEARCH,
+                EvidenceSourceType.WEB_FETCH,
+            }
+        ]
+        if verified_evidence:
+            sections.append("\nVERIFIED_EVIDENCE:")
+            sections.extend(
+                f"- @{ev.id} [{ev.source_type.value}] {ev.locator}: {ev.quote_or_stdout.strip()[:600]}"
+                for ev in verified_evidence
+            )
+
         active_claims = [c for c in snapshot.claims if c.status not in _INACTIVE_OUTLINE_STATUSES]
         solid_claims = [
             c
@@ -393,12 +417,19 @@ class PromptProjector:
                 f"(sensitivity={a.sensitivity_threshold}): {a.statement}"
             )
         for c in assumption_claims:
-            sections.append(f"- @{c.id} [EXPLICIT_ASSUMPTION] {c.text}")
+            tag = (
+                ""
+                if c.text.lstrip().startswith("[EXPLICIT_ASSUMPTION]")
+                else "[EXPLICIT_ASSUMPTION] "
+            )
+            sections.append(f"- @{c.id} {tag}{c.text}")
         if not active_assumptions and not assumption_claims:
             sections.append("- (none)")
 
         sections.append("\nKNOWLEDGE_GAPS:")
-        sections.extend(f"- @{c.id} [KNOWLEDGE_GAP] {c.text}" for c in gap_claims)
+        for c in gap_claims:
+            tag = "" if c.text.lstrip().startswith("[KNOWLEDGE_GAP]") else "[KNOWLEDGE_GAP] "
+            sections.append(f"- @{c.id} {tag}{c.text}")
         if not gap_claims:
             sections.append("- (none)")
 

@@ -20,6 +20,32 @@ _AGENT_SCRUB_RE = re.compile(
 )
 
 
+def _dedupe_repeated_pass(text: str) -> str:
+    """Drop an accidental full-document repetition glued onto the end of synthesis output."""
+    normalized = re.sub(r"([.!?])[ \t]*(#{1,6}[ \t]+)", r"\1\n\n\2", text.strip())
+    m = re.search(r"^(#{1,3}[ \t]+[^\n]{10,})$", normalized, re.MULTILINE)
+    if not m or m.start() > 160:
+        return normalized
+    heading = m.group(1).strip()
+    repeat_idx = normalized.find(heading, m.end() + 80)
+    if repeat_idx == -1:
+        return normalized
+    first_body = re.sub(r"\s+", " ", normalized[m.end() : m.end() + 80]).strip()
+    second_body = re.sub(
+        r"\s+", " ", normalized[repeat_idx + len(heading) : repeat_idx + len(heading) + 80]
+    ).strip()
+    if (
+        first_body
+        and second_body
+        and (
+            first_body[:24] == second_body[:24]
+            or len(set(first_body.split()) & set(second_body.split())) >= 3
+        )
+    ):
+        return normalized[:repeat_idx].rstrip()
+    return normalized
+
+
 def _scrub_agent_identities(text: str, snapshot: GraphSnapshot) -> str:
     cleaned = _AGENT_SCRUB_RE.sub("", text)
     owners = {
@@ -63,28 +89,44 @@ class Synthesizer:
         draft_prompt = (
             "You are the Single-Voice Evidence-Locked Synthesizer.\n"
             "Rules:\n"
-            "1. Synthesize ONE cohesive, domain-native response using ONLY the approved records below.\n"
-            "2. Cite ONLY figures present in VERIFIED_FIGURES or EXPLICIT_ASSUMPTIONS_AND_THRESHOLDS, "
-            "and ONLY URLs listed in ALLOWED_URLS.\n"
-            "3. State explicit assumptions with sensitivity thresholds, preserve CONDITIONAL_ON branches, "
+            "1. Synthesize ONE cohesive, domain-native response using ONLY the approved records below, ONCE without repeating sections.\n"
+            "2. Cite ONLY figures present in VERIFIED_FIGURES, VERIFIED_EVIDENCE, or "
+            "EXPLICIT_ASSUMPTIONS_AND_THRESHOLDS, and ONLY URLs listed in ALLOWED_URLS.\n"
+            "3. Do NOT invent arbitrary numeric weights, rubric scores, or multipliers on qualitative prompts that lack empirical figures.\n"
+            "4. State explicit assumptions with sensitivity thresholds, preserve conditional branches, "
             "and preserve KNOWLEDGE_GAP items transparently without guessing.\n"
-            "4. Never mention internal agents, specialists, tasks, or verification stages.\n"
-            "5. Present verified figures and calculations concisely in prose or Markdown tables; "
-            "do NOT embed raw Python/subprocess scripts or code execution snippets unless asked for code.\n\n"
+            "5. Never mention internal agents, specialists, tasks, verification stages, or internal IDs/tokens "
+            "(such as GLOBAL_INVARIANTS, E_sbx_*, E_file_*, F_*, _backed_off). Refer to sources by human-readable "
+            "names or omit blank Source columns rather than printing empty cells.\n"
+            "6. Present verified figures cleanly; if a derived value is missing or unverified, explain it qualitatively "
+            "without writing partial equations or '[removed]' placeholders.\n"
+            "7. Do NOT embed raw Python/subprocess scripts unless asked for code.\n\n"
             f"{outline}"
         )
         t_mode = "off" if self._budget.is_degraded_mode() else "low"
+        synth_messages = [
+            {"role": "system", "content": static_prefix},
+            {"role": "user", "content": draft_prompt},
+        ]
         resp = await self._llm.complete(
-            [
-                {"role": "system", "content": static_prefix},
-                {"role": "user", "content": draft_prompt},
-            ],
+            synth_messages,
             temperature=0.2,
             max_tokens=self._profile.max_output_tokens_reasoning,
             thinking_mode=t_mode,
         )
         self._budget.record_call(resp.input_tokens, resp.output_tokens)
-        answer = resp.text.strip() or outline
+        if not resp.text.strip() and t_mode != "off" and not self._budget.exhausted():
+            # Reasoning models can spend max_tokens in hidden thoughts and return empty prose.
+            retry_resp = await self._llm.complete(
+                synth_messages,
+                temperature=0.2,
+                max_tokens=self._profile.max_output_tokens_reasoning,
+                thinking_mode="off",
+            )
+            self._budget.record_call(retry_resp.input_tokens, retry_resp.output_tokens)
+            if retry_resp.text.strip():
+                resp = retry_resp
+        answer = _dedupe_repeated_pass(resp.text.strip()) or outline
 
         tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
         if tickets and not self._budget.exhausted():
@@ -94,8 +136,9 @@ class Synthesizer:
             )
             patch_prompt = (
                 "Surgical Synthesis Patcher: Repair ONLY the flagged defects below in the draft prose. "
-                "Remove every unbacked figure or unverified URL while preserving all verified facts, "
-                "assumptions, and knowledge gaps cleanly.\n\n"
+                "Rewrite or remove clauses with unbacked figures or unverified URLs cleanly in plain language "
+                "without leaving broken equations or '[removed]' placeholders, while preserving all verified facts, "
+                "assumptions, and knowledge gaps cleanly. Return the repaired prose ONCE without repeating.\n\n"
                 f"FLAGGED DEFECTS:\n{ticket_notes}\n\n"
                 f"APPROVED OUTLINE:\n{outline}\n\n"
                 f"DRAFT PROSE:\n{answer}"
@@ -105,13 +148,13 @@ class Synthesizer:
                     {"role": "system", "content": static_prefix},
                     {"role": "user", "content": patch_prompt},
                 ],
-                temperature=0.0,
+                temperature=0.2,
                 max_tokens=self._profile.max_output_tokens_reasoning,
                 thinking_mode="off",
             )
             self._budget.record_call(patch_resp.input_tokens, patch_resp.output_tokens)
             if patch_resp.text.strip():
-                answer = patch_resp.text.strip()
+                answer = _dedupe_repeated_pass(patch_resp.text.strip())
                 tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
 
         if tickets:
@@ -124,7 +167,7 @@ class Synthesizer:
             if bad_tokens:
                 for tok in sorted(bad_tokens, key=len, reverse=True):
                     answer = re.sub(
-                        rf"(?<![A-Za-z0-9_.]){re.escape(tok)}(?![A-Za-z0-9_.])",
+                        rf"(?<![A-Za-z0-9_.])(?<!\d,){re.escape(tok)}(?![A-Za-z0-9_%]|\.[A-Za-z0-9]|,\d)",
                         "[removed]",
                         answer,
                     )

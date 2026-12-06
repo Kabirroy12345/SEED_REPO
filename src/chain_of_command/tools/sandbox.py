@@ -65,107 +65,6 @@ try:
 except ImportError:
     resource = None
 
-BLOCKED_ROOTS = frozenset({
-    "socket",
-    "_socket",
-    "urllib",
-    "urllib3",
-    "http",
-    "httpx",
-    "requests",
-    "subprocess",
-    "_posixsubprocess",
-    "ctypes",
-    "_ctypes",
-    "pty",
-    "multiprocessing",
-    "webbrowser",
-    "ftplib",
-    "smtplib",
-    "telnetlib",
-    "xmlrpc",
-    "ssl",
-    "_ssl",
-})
-
-BLOCKED_FULLNAMES = frozenset({
-    "http.client",
-    "asyncio.subprocess",
-})
-
-BLOCKED_AUDIT_EVENTS = frozenset({
-    "os.system",
-    "os.posix_spawn",
-    "os.exec",
-    "os.fork",
-    "os.forkpty",
-    "os.kill",
-    "os.spawn",
-    "subprocess.Popen",
-    "ctypes.dlopen",
-})
-
-
-_REALPATH = os.path.realpath
-_ABSPATH = os.path.abspath
-_COMMONPATH = os.path.commonpath
-_WRITE_OPEN_FLAGS = (
-    getattr(os, "O_WRONLY", 1)
-    | getattr(os, "O_RDWR", 2)
-    | getattr(os, "O_CREAT", 64)
-    | getattr(os, "O_APPEND", 1024)
-    | getattr(os, "O_TRUNC", 512)
-)
-_SCRATCH_REAL = ""
-_WS_REAL = None
-_ALLOWED_READ_ROOTS = ()
-
-
-def _under_root(path_val, root):
-    if not root:
-        return False
-    try:
-        return _COMMONPATH([path_val, root]) == root
-    except ValueError:
-        return False
-
-
-class _SandboxImportBlocker:
-    def find_spec(self, fullname, path=None, target=None):
-        root = fullname.split(".", 1)[0]
-        if root in BLOCKED_ROOTS or fullname in BLOCKED_FULLNAMES:
-            raise PermissionError(f"Sandbox blocked import of '{fullname}'")
-        return None
-
-
-def _sandbox_audit_hook(event, args):
-    if event == "import":
-        name = str(args[0])
-        root = name.split(".", 1)[0]
-        if root in BLOCKED_ROOTS or name in BLOCKED_FULLNAMES:
-            raise PermissionError(f"Sandbox blocked import of '{name}'")
-    elif event in BLOCKED_AUDIT_EVENTS or event.startswith("socket."):
-        raise PermissionError(f"Sandbox blocked operation '{event}'")
-    elif event == "os.chdir":
-        raise PermissionError("Sandbox blocked os.chdir outside scratch dir")
-    elif event in ("os.listdir", "os.scandir") and args and isinstance(args[0], (str, bytes)):
-        target = _REALPATH(_ABSPATH(os.fsdecode(args[0])))
-        if not any(_under_root(target, root) for root in _ALLOWED_READ_ROOTS):
-            raise PermissionError(f"Sandbox blocked directory read outside allowed roots: '{target}'")
-    elif event == "open" and args and isinstance(args[0], (str, bytes)):
-        target = _REALPATH(_ABSPATH(os.fsdecode(args[0])))
-        mode = args[1] if len(args) > 1 else None
-        flags = args[2] if len(args) > 2 else 0
-        is_write = (
-            isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
-        ) or bool(int(flags or 0) & _WRITE_OPEN_FLAGS)
-        if is_write:
-            if not _under_root(target, _SCRATCH_REAL) or _under_root(target, _WS_REAL):
-                raise PermissionError(f"Sandbox blocked file write outside scratch dir: '{target}'")
-        elif not any(_under_root(target, root) for root in _ALLOWED_READ_ROOTS):
-            raise PermissionError(f"Sandbox blocked file read outside allowed roots: '{target}'")
-
-
 def _apply_rlimits(timeout_sec: int, vmem_limit_mb: int) -> None:
     if resource is None:
         return
@@ -189,7 +88,145 @@ def _apply_rlimits(timeout_sec: int, vmem_limit_mb: int) -> None:
             pass
 
 
-def _install_security_barrier() -> None:
+def _install_security_barrier(
+    scratch_real: str,
+    ws_real: str | None,
+    allowed_read_roots: tuple[str, ...],
+    z3_preloaded: bool,
+) -> None:
+    blocked_roots = frozenset({
+        "socket",
+        "_socket",
+        "urllib3",
+        "http",
+        "httpx",
+        "requests",
+        "subprocess",
+        "_posixsubprocess",
+        "ctypes",
+        "_ctypes",
+        "pty",
+        "multiprocessing",
+        "webbrowser",
+        "ftplib",
+        "smtplib",
+        "telnetlib",
+        "xmlrpc",
+        "ssl",
+        "_ssl",
+    })
+    blocked_fullnames = frozenset({
+        "http.client",
+        "asyncio.subprocess",
+        "urllib.request",
+        "urllib.error",
+        "urllib.robotparser",
+    })
+    blocked_audit_events = frozenset({
+        "os.system",
+        "os.posix_spawn",
+        "os.exec",
+        "os.fork",
+        "os.forkpty",
+        "os.kill",
+        "os.spawn",
+        "os.symlink",
+        "os.link",
+        "subprocess.Popen",
+        "sys._getframe",
+    })
+    realpath = os.path.realpath
+    abspath = os.path.abspath
+    commonpath = os.path.commonpath
+    fsdecode = os.fsdecode
+    write_open_flags = (
+        getattr(os, "O_WRONLY", 1)
+        | getattr(os, "O_RDWR", 2)
+        | getattr(os, "O_CREAT", 64)
+        | getattr(os, "O_APPEND", 1024)
+        | getattr(os, "O_TRUNC", 512)
+    )
+
+    def _under_root(path_val, root):
+        if not root:
+            return False
+        try:
+            return commonpath([path_val, root]) == root
+        except ValueError:
+            return False
+
+    def _check_scratch_write(raw_path, event_name):
+        if not isinstance(raw_path, (str, bytes)):
+            raise PermissionError(f"Sandbox blocked {event_name} on non-path descriptor")
+        target = realpath(abspath(fsdecode(raw_path)))
+        if (
+            not _under_root(target, scratch_real)
+            or _under_root(target, ws_real)
+            or target == scratch_real
+        ):
+            raise PermissionError(f"Sandbox blocked {event_name} outside scratch dir: '{target}'")
+
+    class _SandboxImportBlocker:
+        def find_spec(self, fullname, path=None, target=None):
+            root = fullname.split(".", 1)[0]
+            if root in blocked_roots or fullname in blocked_fullnames:
+                raise PermissionError(f"Sandbox blocked import of '{fullname}'")
+            return None
+
+    def _sandbox_audit_hook(event, args):
+        if event == "import":
+            name = str(args[0])
+            root = name.split(".", 1)[0]
+            if root in blocked_roots or name in blocked_fullnames:
+                raise PermissionError(f"Sandbox blocked import of '{name}'")
+        elif event in blocked_audit_events or event.startswith("socket."):
+            raise PermissionError(f"Sandbox blocked operation '{event}'")
+        elif event.startswith("ctypes.") and not (z3_preloaded and event == "ctypes.cdata/buffer"):
+            raise PermissionError(f"Sandbox blocked operation '{event}'")
+        elif event == "os.chdir":
+            raise PermissionError("Sandbox blocked os.chdir outside scratch dir")
+        elif event in ("os.listdir", "os.scandir") and args and isinstance(args[0], (str, bytes)):
+            target = realpath(abspath(fsdecode(args[0])))
+            if not any(_under_root(target, root) for root in allowed_read_roots):
+                raise PermissionError(
+                    f"Sandbox blocked directory read outside allowed roots: '{target}'"
+                )
+        elif event in ("os.remove", "os.unlink", "os.rmdir"):
+            if len(args) > 1 and isinstance(args[1], int) and args[1] >= 0:
+                raise PermissionError(f"Sandbox blocked {event} with dir_fd")
+            if args:
+                _check_scratch_write(args[0], event)
+        elif event in ("os.chmod", "os.mkdir"):
+            if len(args) > 2 and isinstance(args[2], int) and args[2] >= 0:
+                raise PermissionError(f"Sandbox blocked {event} with dir_fd")
+            if args:
+                _check_scratch_write(args[0], event)
+        elif event == "os.truncate":
+            if args:
+                _check_scratch_write(args[0], event)
+        elif event in ("os.rename", "os.replace"):
+            if any(isinstance(fd, int) and fd >= 0 for fd in args[2:4]):
+                raise PermissionError(f"Sandbox blocked {event} with dir_fd")
+            if len(args) >= 2:
+                _check_scratch_write(args[0], event)
+                _check_scratch_write(args[1], event)
+        elif event == "open" and args and isinstance(args[0], (str, bytes)):
+            target = realpath(abspath(fsdecode(args[0])))
+            mode = args[1] if len(args) > 1 else None
+            flags = args[2] if len(args) > 2 else 0
+            is_write = (
+                isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
+            ) or bool(int(flags or 0) & write_open_flags)
+            if is_write:
+                if not _under_root(target, scratch_real) or _under_root(target, ws_real):
+                    raise PermissionError(
+                        f"Sandbox blocked file write outside scratch dir: '{target}'"
+                    )
+            elif not any(_under_root(target, root) for root in allowed_read_roots):
+                raise PermissionError(
+                    f"Sandbox blocked file read outside allowed roots: '{target}'"
+                )
+
     os.environ.clear()
 
     def _blocked_os_call(*_args, **_kwargs):
@@ -211,6 +248,8 @@ def _install_security_barrier() -> None:
             "killpg",
             "startfile",
             "_exit",
+            "symlink",
+            "link",
         ):
             if hasattr(target, name):
                 setattr(target, name, _blocked_os_call)
@@ -219,13 +258,22 @@ def _install_security_barrier() -> None:
             if attr.startswith(("spawn", "exec", "posix_spawn")):
                 setattr(target, attr, _blocked_os_call)
 
+    if z3_preloaded:
+        z3_core = sys.modules.get("z3.z3core")
+        z3_ctypes = getattr(z3_core, "ctypes", None) if z3_core is not None else None
+        if z3_ctypes is not None and hasattr(z3_ctypes, "pythonapi"):
+            try:
+                delattr(z3_ctypes, "pythonapi")
+            except (AttributeError, TypeError):
+                pass
+
     for mod_name in list(sys.modules.keys()):
         root = mod_name.split(".", 1)[0]
-        if root in BLOCKED_ROOTS or mod_name in BLOCKED_FULLNAMES:
+        if root in blocked_roots or mod_name in blocked_fullnames:
             sys.modules.pop(mod_name, None)
 
     sys.meta_path.insert(0, _SandboxImportBlocker())
-    # Irreversible CPython audit hook blocks sys.meta_path tampering, posix.system, and ctypes.dlopen.
+    # Irreversible CPython audit hook blocks sys.meta_path tampering, posix.system, sys._getframe, and ctypes.
     sys.addaudithook(_sandbox_audit_hook)
 
 
@@ -254,13 +302,12 @@ def main() -> int:
     if re.search(r"\bz3\b", combined_source):
         preloaded["z3"] = importlib.import_module("z3")
 
-    global _SCRATCH_REAL, _WS_REAL, _ALLOWED_READ_ROOTS
-    _SCRATCH_REAL = _REALPATH(os.getcwd())
-    _WS_REAL = _REALPATH(workspace_dir) if workspace_dir else None
+    scratch_real = os.path.realpath(os.getcwd())
+    ws_real = os.path.realpath(workspace_dir) if workspace_dir else None
     read_roots = []
     for candidate in (
-        _SCRATCH_REAL,
-        _WS_REAL,
+        scratch_real,
+        ws_real,
         sys.prefix,
         sys.base_prefix,
         sys.exec_prefix,
@@ -268,35 +315,53 @@ def main() -> int:
     ):
         if candidate:
             try:
-                rc = _REALPATH(candidate)
+                rc = os.path.realpath(candidate)
                 if rc not in read_roots:
                     read_roots.append(rc)
             except OSError:
                 pass
-    _ALLOWED_READ_ROOTS = tuple(read_roots)
 
-    _install_security_barrier()
-    real_stdout = sys.stdout
+    _sys = sys
+    _io = io
+    _json = json
+    _time = time
+    _contextlib = contextlib
+    _traceback = traceback
+    _mod_type = type(sys)
+
+    _install_security_barrier(
+        scratch_real,
+        ws_real,
+        tuple(read_roots),
+        "z3" in preloaded,
+    )
+    old_main = _sys.modules.get("__main__")
+    if old_main is not None:
+        for _k in list(old_main.__dict__):
+            if _k != "__builtins__":
+                old_main.__dict__.pop(_k, None)
+    real_stdout = _sys.stdout
 
     results = {}
     for check_id, code in checks.items():
-        stdout_buf = io.StringIO()
-        stderr_buf = io.StringIO()
-        start = time.perf_counter()
+        _sys.modules["__main__"] = _mod_type("__main__")
+        stdout_buf = _io.StringIO()
+        stderr_buf = _io.StringIO()
+        start = _time.perf_counter()
         ok = True
         error = None
         exec_globals = {"__name__": "__main__", **preloaded}
         if workspace_dir:
             exec_globals["WORKSPACE_DIR"] = workspace_dir
         try:
-            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            with _contextlib.redirect_stdout(stdout_buf), _contextlib.redirect_stderr(stderr_buf):
                 compiled = compile(code, f"<sandbox:{check_id}>", "exec")
                 exec(compiled, exec_globals, exec_globals)
         except BaseException as exc:
             ok = False
             error = f"{type(exc).__name__}: {exc}"
-            stderr_buf.write(traceback.format_exc())
-        duration_ms = (time.perf_counter() - start) * 1000.0
+            stderr_buf.write(_traceback.format_exc())
+        duration_ms = (_time.perf_counter() - start) * 1000.0
         results[check_id] = {
             "ok": ok,
             "stdout": stdout_buf.getvalue(),
@@ -306,7 +371,7 @@ def main() -> int:
             "error": error,
         }
 
-    real_stdout.write(f"\n{result_sentinel}\n{json.dumps(results)}\n{result_sentinel}\n")
+    real_stdout.write(f"\n{result_sentinel}\n{_json.dumps(results)}\n{result_sentinel}\n")
     real_stdout.flush()
     return 0
 
@@ -405,15 +470,29 @@ def _copy_workspace_readonly(src: Path, dst: Path) -> None:
 
 def _force_cleanup_dir(path: Path) -> None:
     """Delete temp directory even when read-only workspace files were copied inside."""
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return
-    for root, _dirs, files in os.walk(path):
+    if not path.is_symlink():
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+    for root, dirs, files in os.walk(path, followlinks=False):
+        root_path = Path(root)
+        for dname in dirs:
+            dpath = root_path / dname
+            if not dpath.is_symlink():
+                try:
+                    os.chmod(dpath, 0o700)
+                except OSError:
+                    pass
         for fname in files:
-            fpath = Path(root) / fname
-            try:
-                os.chmod(fpath, 0o666)
-            except OSError:
-                pass
+            fpath = root_path / fname
+            if not fpath.is_symlink():
+                try:
+                    os.chmod(fpath, 0o666)
+                except OSError:
+                    pass
     shutil.rmtree(path, ignore_errors=True)
 
 
