@@ -63,7 +63,7 @@ const state = {
   sseTimer: null,
   liveClockTimer: null,
   livePollTimer: null,
-  theme: "light",
+  theme: "dark",
   leftRailCollapsed: false,
   rightRailCollapsed: false,
   promptToggledByRun: new Map(),
@@ -2662,7 +2662,9 @@ function renderUserRecentRuns() {
   const wrap = $("user-recent-wrap");
   const list = $("user-recent-list");
   if (!wrap || !list) return;
-  const visibleRuns = state.runs.slice(0, 6);
+  const nonFault = state.runs.filter((r) => !String(r.run_id || "").toLowerCase().startsWith("fault"));
+  const faultRuns = state.runs.filter((r) => String(r.run_id || "").toLowerCase().startsWith("fault"));
+  const visibleRuns = [...nonFault, ...faultRuns].slice(0, 6);
   if (visibleRuns.length === 0) {
     wrap.setAttribute("hidden", "");
     list.innerHTML = "";
@@ -3214,6 +3216,59 @@ function renderUserPanel() {
     }
   }
 
+  // 4-Tile Bento Verification Stats Strip
+  const bentoEl = $("user-bento-stats");
+  if (bentoEl) {
+    const tasks = snap.tasks || [];
+    const wavesN = computeTaskWaves(tasks).size;
+    const verifiedN = tasks.filter((t) => String(t.status || "").toUpperCase() === "VERIFIED").length;
+    const evN = (snap.evidence || []).length;
+    const figN = (snap.figures || []).length;
+    const rejN = (snap.rejections || []).length;
+    const appliedN = (snap.patches || []).filter((p) => p.applied).length;
+    const isBaseline = String(status.run_type || "team").toLowerCase() === "baseline";
+
+    let trustVal = running ? `${pct}%` : runState;
+    let trustSub = running ? status.phase || "Running live…" : "Audit pending";
+    let trustTone = running ? "tone-cyan" : failed ? "tone-rose" : "tone-indigo";
+    if (audit) {
+      const totalF = Math.max(0, Number(audit.extracted_figures_count || 0));
+      const unbF = Math.max(0, Number(audit.unbacked_figures_count || 0));
+      const score = totalF > 0 ? Math.max(0, Math.round(((totalF - unbF) / totalF) * 100)) : 100;
+      trustVal = `${score}%`;
+      trustSub = unbF === 0 ? `0 of ${totalF} unbacked` : `${unbF} of ${totalF} unbacked`;
+      trustTone = unbF === 0 ? "tone-emerald" : "tone-rose";
+    }
+
+    const tile1Val = isBaseline ? `${status.llm_calls ?? 0} Turns` : `${verifiedN} / ${tasks.length || 1}`;
+    const tile1Sub = isBaseline
+      ? "Single-Agent ReAct"
+      : `${wavesN || 1} parallel wave${(wavesN || 1) === 1 ? "" : "s"}`;
+
+    bentoEl.innerHTML = `
+      <div class="bento-tile spotlight-card tone-indigo">
+        <span class="bento-label">${isBaseline ? "Agent Turns" : "Specialist Tasks"}</span>
+        <strong class="bento-val">${escapeHtml(tile1Val)}</strong>
+        <span class="bento-sub">${escapeHtml(tile1Sub)}</span>
+      </div>
+      <div class="bento-tile spotlight-card tone-cyan">
+        <span class="bento-label">Verified Proofs</span>
+        <strong class="bento-val">${formatNumber(evN + figN)}</strong>
+        <span class="bento-sub">${evN} tool runs · ${figN} figures</span>
+      </div>
+      <div class="bento-tile spotlight-card ${rejN > 0 ? "tone-amber" : "tone-emerald"}">
+        <span class="bento-label">Audit Gate</span>
+        <strong class="bento-val">${rejN > 0 ? `${rejN} Caught` : "Clean Pass"}</strong>
+        <span class="bento-sub">${appliedN > 0 ? `${appliedN} file patched safely` : "Zero leaked defects"}</span>
+      </div>
+      <div class="bento-tile spotlight-card ${trustTone}">
+        <span class="bento-label">Grounding Score</span>
+        <strong class="bento-val">${escapeHtml(trustVal)}</strong>
+        <span class="bento-sub">${escapeHtml(trustSub)}</span>
+      </div>
+    `;
+  }
+
   // Roadmap steps
   const stepsEl = $("user-roadmap-steps");
   if (stepsEl) {
@@ -3396,6 +3451,26 @@ async function handleUserAskSubmit(event) {
 
 /* ---------- Event Wiring ---------- */
 function wireEvents() {
+  // Cursor-tracking specular spotlight on elevated glass cards
+  document.addEventListener("pointermove", (e) => {
+    const card = e.target?.closest?.(".spotlight-card");
+    if (!card) return;
+    const rect = card.getBoundingClientRect();
+    card.style.setProperty("--mx", `${e.clientX - rect.left}px`);
+    card.style.setProperty("--my", `${e.clientY - rect.top}px`);
+  });
+
+  // 1-click starter prompt chips
+  document.querySelectorAll("[data-sample-prompt]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const inp = $("user-prompt-input");
+      if (!inp) return;
+      inp.value = chip.dataset.samplePrompt || "";
+      inp.focus();
+      showToast("Example prompt loaded — click Ask to run live!");
+    });
+  });
+
   // User / Admin Dual-Panel Switcher
   document.querySelectorAll(".panel-switch-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchPanelMode(btn.dataset.panelMode));
@@ -3837,11 +3912,11 @@ function wireEvents() {
 
 /* ---------- Boot ---------- */
 async function init() {
-  let savedTheme = "light";
+  let savedTheme = "dark";
   try {
-    savedTheme = window.localStorage.getItem("coc_observatory_theme") || "light";
+    savedTheme = window.localStorage.getItem("coc_observatory_theme") || "dark";
   } catch {
-    savedTheme = "light";
+    savedTheme = "dark";
   }
   applyTheme(savedTheme);
 

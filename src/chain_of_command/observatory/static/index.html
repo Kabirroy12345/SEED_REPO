@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -7,7 +7,13 @@
   <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
-<body>
+<body data-panel="user">
+  <div class="aurora-bg" aria-hidden="true">
+    <div class="aurora-orb aurora-orb-1"></div>
+    <div class="aurora-orb aurora-orb-2"></div>
+    <div class="aurora-orb aurora-orb-3"></div>
+    <div class="aurora-grid"></div>
+  </div>
   <a class="skip-link" href="#main-workbench">Skip to workbench</a>
 
   <!-- Unified 2px geometric wayfinding SVG icon sprite -->
@@ -178,103 +184,125 @@
       <!-- Hero Prompt Search Bar -->
       <div class="user-hero">
         <div class="user-hero-head">
-          <span class="user-eyebrow">VERIFIED MULTI-AGENT WORKSPACE</span>
-          <h2 class="user-hero-title">Ask anything. Watch every step verified live.</h2>
+          <span class="user-eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            MULTI-AGENT VERIFICATION ENGINE · SCADG + Z3 + BLIND AUDIT
+          </span>
+          <h2 class="user-hero-title">
+            Ask anything. <span class="gradient-text">Watch every step verified live.</span>
+          </h2>
           <p class="user-hero-sub">
-            Specialist AI agents split the work, compute math in a locked Python/Z3 sandbox, and audit every claim before answering.
+            Specialist AI agents split independent tracks, compute math inside a locked Python/Z3 sandbox, and audit every claim before answering.
           </p>
         </div>
 
-        <form id="user-prompt-form" class="user-search-card">
-          <div class="user-search-row">
-            <span class="user-search-icon" aria-hidden="true">
-              <svg class="ic"><use href="#ic-search"/></svg>
-            </span>
-            <textarea
-              id="user-prompt-input"
-              class="user-search-input"
-              rows="2"
-              placeholder="Ask a complex question, budget check, audit, or code analysis…"
-              aria-label="Enter your prompt"
-            ></textarea>
-            <button type="submit" id="btn-user-ask" class="btn-user-ask">
-              <span id="btn-user-ask-label">Ask</span>
-              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
-            </button>
-          </div>
-
-          <div class="user-search-toolbar">
-            <div class="user-mode-pills" role="group" aria-label="Execution mode">
-              <button type="button" class="user-mode-pill active" data-user-mode="team">Multi-Agent Team</button>
-              <button type="button" class="user-mode-pill" data-user-mode="baseline">Single Agent</button>
-              <button type="button" class="user-mode-pill" data-user-mode="ab_pair">A/B Race</button>
-            </div>
-            <div class="user-toolbar-right">
-              <button
-                type="button"
-                id="btn-user-settings-toggle"
-                class="btn-inline-action"
-                aria-expanded="false"
-                aria-controls="user-settings-tray"
-              >
-                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-sliders"/></svg>
-                <span>Model &amp; Options</span>
-              </button>
-              <button type="button" id="btn-user-open-admin" class="btn-inline-action">
-                <span>Heavy Admin View</span>
-                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
+        <div class="search-beam-frame">
+          <form id="user-prompt-form" class="user-search-card spotlight-card">
+            <div class="user-search-row">
+              <span class="user-search-icon" aria-hidden="true">
+                <svg class="ic"><use href="#ic-search"/></svg>
+              </span>
+              <textarea
+                id="user-prompt-input"
+                class="user-search-input"
+                rows="2"
+                placeholder="Ask a complex question, budget audit, SLA verification, or codebase review…"
+                aria-label="Enter your prompt"
+              ></textarea>
+              <button type="submit" id="btn-user-ask" class="btn-user-ask">
+                <span id="btn-user-ask-label">Ask</span>
+                <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
               </button>
             </div>
-          </div>
 
-          <!-- Optional Collapsible Settings Tray (keeps User UI ultra-clean) -->
-          <div id="user-settings-tray" class="user-settings-tray" hidden>
-            <div class="user-settings-grid">
-              <label class="field-group">
-                <span class="field-label">Provider</span>
-                <select id="user-provider" class="field-select">
-                  <option value="gemini">gemini</option>
-                  <option value="openai">openai</option>
-                  <option value="anthropic">anthropic</option>
-                  <option value="openrouter">openrouter</option>
-                  <option value="ollama">ollama</option>
-                  <option value="vllm">vllm</option>
-                  <option value="sglang">sglang</option>
-                </select>
-              </label>
-              <label class="field-group">
-                <span class="field-label">Model</span>
-                <input type="text" id="user-model" class="field-input" placeholder="Provider default" />
-              </label>
-              <label class="field-group">
-                <span class="field-label">Profile</span>
-                <select id="user-profile" class="field-select">
-                  <option value="low_mem">low_mem</option>
-                  <option value="slm">slm</option>
-                  <option value="standard">standard</option>
-                </select>
-              </label>
-              <label class="field-group">
-                <span class="field-label">Workspace Path (Optional)</span>
-                <input type="text" id="user-workspace" class="field-input" placeholder="Optional project folder" />
-              </label>
+            <div class="user-search-toolbar">
+              <div class="user-mode-pills" role="group" aria-label="Execution mode">
+                <button type="button" class="user-mode-pill active" data-user-mode="team">Multi-Agent Team</button>
+                <button type="button" class="user-mode-pill" data-user-mode="baseline">Single Agent</button>
+                <button type="button" class="user-mode-pill" data-user-mode="ab_pair">A/B Race</button>
+              </div>
+              <div class="user-toolbar-right">
+                <span class="kbd-hint" aria-hidden="true">Enter ↵ to submit</span>
+                <button
+                  type="button"
+                  id="btn-user-settings-toggle"
+                  class="btn-inline-action"
+                  aria-expanded="false"
+                  aria-controls="user-settings-tray"
+                >
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-sliders"/></svg>
+                  <span>Model &amp; Options</span>
+                </button>
+                <button type="button" id="btn-user-open-admin" class="btn-inline-action btn-admin-glow">
+                  <span>Heavy Admin View</span>
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
+                </button>
+              </div>
             </div>
-            <div class="user-settings-checks">
-              <label class="checkbox-item">
-                <input type="checkbox" id="user-apply-patches" checked />
-                <span>Apply verified file patches</span>
-              </label>
-              <label class="checkbox-item">
-                <input type="checkbox" id="user-web-search" />
-                <span>Enable opt-in web search (offline by default)</span>
-              </label>
+
+            <!-- Optional Collapsible Settings Tray (keeps User UI ultra-clean) -->
+            <div id="user-settings-tray" class="user-settings-tray" hidden>
+              <div class="user-settings-grid">
+                <label class="field-group">
+                  <span class="field-label">Provider</span>
+                  <select id="user-provider" class="field-select">
+                    <option value="gemini">gemini</option>
+                    <option value="openai">openai</option>
+                    <option value="anthropic">anthropic</option>
+                    <option value="openrouter">openrouter</option>
+                    <option value="ollama">ollama</option>
+                    <option value="vllm">vllm</option>
+                    <option value="sglang">sglang</option>
+                  </select>
+                </label>
+                <label class="field-group">
+                  <span class="field-label">Model</span>
+                  <input type="text" id="user-model" class="field-input" placeholder="Provider default" />
+                </label>
+                <label class="field-group">
+                  <span class="field-label">Profile</span>
+                  <select id="user-profile" class="field-select">
+                    <option value="low_mem">low_mem</option>
+                    <option value="slm">slm</option>
+                    <option value="standard">standard</option>
+                  </select>
+                </label>
+                <label class="field-group">
+                  <span class="field-label">Workspace Path (Optional)</span>
+                  <input type="text" id="user-workspace" class="field-input" placeholder="Optional project folder" />
+                </label>
+              </div>
+              <div class="user-settings-checks">
+                <label class="checkbox-item">
+                  <input type="checkbox" id="user-apply-patches" checked />
+                  <span>Apply verified file patches</span>
+                </label>
+                <label class="checkbox-item">
+                  <input type="checkbox" id="user-web-search" />
+                  <span>Enable opt-in web search (offline by default)</span>
+                </label>
+              </div>
             </div>
-          </div>
 
-          <div id="user-launch-error" class="alert-band alert-error user-inline-alert" role="alert" hidden></div>
-        </form>
+            <div id="user-launch-error" class="alert-band alert-error user-inline-alert" role="alert" hidden></div>
+          </form>
+        </div>
 
-        <!-- Quick Recent Runs / Try-an-Example Bar -->
+        <!-- 1-Click Starter Prompts -->
+        <div class="user-samples-row" aria-label="Example prompts">
+          <span class="user-recent-label">Try Asking:</span>
+          <button type="button" class="sample-prompt-chip" data-sample-prompt="Verify whether monthly cloud costs of $9,200 compute, $4,100 storage, and $2,950 network stay under an $18,000 budget cap and compute the exact traffic surge % that breaks the cap.">
+            Cloud Budget &amp; Surge Threshold
+          </button>
+          <button type="button" class="sample-prompt-chip" data-sample-prompt="Compare migrating a monolith to 3 microservices vs. modularizing in place given a 14-week deadline, 4 engineers, and a $60,000 infrastructure cap. Flag any missing telemetry as a knowledge gap.">
+            Architecture Tradeoff &amp; Gap Audit
+          </button>
+          <button type="button" class="sample-prompt-chip" data-sample-prompt="Check if a database failover SLA of <= 30 seconds is violated by a 45-second timeout and verify an optimal compliant timeout in Python/Z3.">
+            Z3 SLA Constraint Verification
+          </button>
+        </div>
+
+        <!-- Quick Recent Runs Bar -->
         <div id="user-recent-wrap" class="user-recent-wrap" hidden>
           <span class="user-recent-label">Recent Runs:</span>
           <div id="user-recent-list" class="user-recent-list"></div>
@@ -284,7 +312,7 @@
       <!-- Active Run Behind-the-Scenes Roadmap + Verified Answer -->
       <div id="user-result-area" class="user-result-area" hidden>
         <!-- Active Prompt & Live Progress Strip -->
-        <section class="user-status-card" aria-label="Active run progress">
+        <section class="user-status-card spotlight-card" aria-label="Active run progress">
           <div class="user-status-top">
             <div class="user-status-prompt-wrap">
               <span id="user-run-gate" class="user-gate-pill">--</span>
@@ -299,7 +327,7 @@
                 <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-stop"/></svg>
                 <span>Stop</span>
               </button>
-              <button type="button" id="btn-user-inspect-admin" class="btn-inline-action">
+              <button type="button" id="btn-user-inspect-admin" class="btn-inline-action btn-admin-glow">
                 <span>Inspect in Admin</span>
                 <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
               </button>
@@ -311,8 +339,11 @@
           <div id="user-error-banner" class="alert-band alert-error" role="alert" hidden></div>
         </section>
 
+        <!-- 4-Tile Bento Live Telemetry Strip -->
+        <section id="user-bento-stats" class="user-bento-stats" aria-label="Run verification metrics"></section>
+
         <!-- Visual Behind-the-Scenes Roadmap -->
-        <section class="user-roadmap-card" aria-label="Behind the scenes execution roadmap">
+        <section class="user-roadmap-card spotlight-card" aria-label="Behind the scenes execution roadmap">
           <div class="user-card-head">
             <div>
               <h3 class="user-section-title">Behind-the-Scenes Roadmap</h3>
