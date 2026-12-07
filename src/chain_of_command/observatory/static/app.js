@@ -70,6 +70,11 @@ const state = {
   highlightedPatchId: null,
   pendingDeleteRunId: null,
   pendingDeleteTimer: null,
+  panelMode: "user",
+  userMode: "team",
+  userRoadmapCollapsed: false,
+  userProofNodeId: null,
+  userPairedBaselineId: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -168,15 +173,20 @@ function badgeClassForStatus(statusVal) {
 
 function syncUrlState() {
   const url = new URL(window.location.href);
+  if (state.panelMode === "admin") url.searchParams.set("panel", "admin");
+  else url.searchParams.delete("panel");
   if (state.activeRunId) url.searchParams.set("run", state.activeRunId);
   else url.searchParams.delete("run");
-  if (state.activeView && state.activeView !== "verdict") {
+  if (state.panelMode === "admin" && state.activeView && state.activeView !== "verdict") {
     url.searchParams.set("tab", state.activeView);
   } else {
     url.searchParams.delete("tab");
   }
-  if (state.inspectedNodeId) url.searchParams.set("node", state.inspectedNodeId);
-  else url.searchParams.delete("node");
+  if (state.panelMode === "admin" && state.inspectedNodeId) {
+    url.searchParams.set("node", state.inspectedNodeId);
+  } else {
+    url.searchParams.delete("node");
+  }
   window.history.replaceState({}, "", url.toString());
 }
 
@@ -217,12 +227,22 @@ function renderInlineMd(escapedLine, nodeIndex) {
     tokens.push(html);
     return `%%INLINETOK_${idx}%%`;
   };
-  let text = escapedLine.replace(/`([^`]+)`/g, (_m, inner) => stash(`<code>${inner}</code>`));
+  let text = escapedLine.replace(/`([^`]+)`/g, (_m, inner) => {
+    const trimmed = String(inner || "").trim();
+    const citeMatch = trimmed.match(/^@([PEFACDK](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*))$/);
+    if (citeMatch && nodeIndex && nodeIndex.has(citeMatch[1])) {
+      const safeId = escapeHtml(citeMatch[1]);
+      return stash(
+        `<button type="button" class="cite-chip" data-cite-id="${safeId}" title="Inspect @${safeId}">@${safeId}</button>`,
+      );
+    }
+    return stash(`<code>${inner}</code>`);
+  });
   text = text.replace(/\$\$([^$\n]+?)\$\$/g, (_m, expr) =>
     stash(`<span class="math-inline">${formatMathExpr(expr)}</span>`),
   );
   text = text.replace(
-    /\$(?!\s)(?!\d[\d,.]*[KMBTkmbt]?(?:\s|\$))([^$\n]*?[\\_^{}=][^$\n]*?)(?<!\s)\$/g,
+    /\$(?!\s)(?!\d[\d,.]*[KMBTkmbt]?(?:\s|\$|\/|\*\*|\)|,|;|:))((?:(?!%%INLINETOK_)[^$\n])*?[\\_^{}=](?:(?!%%INLINETOK_)[^$\n])*?)(?<!\s)\$/g,
     (_m, expr) => stash(`<span class="math-inline">${formatMathExpr(expr)}</span>`),
   );
   text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) =>
@@ -587,6 +607,12 @@ function applyLauncherDefaults() {
   if ($("launch-workspace") && d.workspace_root) $("launch-workspace").value = d.workspace_root;
   if ($("launch-web-search")) $("launch-web-search").checked = Boolean(d.enable_web_search);
 
+  if ($("user-provider") && d.provider) $("user-provider").value = d.provider;
+  if ($("user-model") && d.model) $("user-model").value = d.model;
+  if ($("user-profile") && d.profile) $("user-profile").value = d.profile;
+  if ($("user-workspace") && d.workspace_root) $("user-workspace").value = d.workspace_root;
+  if ($("user-web-search")) $("user-web-search").checked = Boolean(d.enable_web_search);
+
   const note = $("launch-unavailable-note");
   const submit = $("btn-launch-submit");
   if (!state.capabilities.can_launch) {
@@ -607,6 +633,7 @@ async function fetchRuns({ autoSelect = false } = {}) {
   state.runs = Array.isArray(data.runs) ? data.runs : [];
   assignGateCodes(state.runs);
   renderRunConcourse();
+  renderUserRecentRuns();
   populateCompareSelects();
 
   if (autoSelect && state.runs.length > 0) {
@@ -646,6 +673,7 @@ async function selectRun(runId, { preserveNode = null } = {}) {
   }
   closeAllDrawers();
   renderRunConcourse();
+  renderUserRecentRuns();
   await loadRunDetail(runId, { animateFlap: switched });
   attachSseIfActive();
   syncUrlState();
@@ -677,6 +705,7 @@ async function loadRunDetail(runId, { animateFlap = false } = {}) {
     renderHeaderAndStages({ animateFlap });
     renderActiveView();
     renderInspector();
+    renderUserPanel();
   } catch (err) {
     if (err?.status === 404) closeSse();
     showToast(`Failed to load run: ${err.message}`);
@@ -858,6 +887,7 @@ function renderEmptyState() {
   $("stage-verdict-val").textContent = "--";
   $("stage-verdict-sub").textContent = "Prose grounding";
   renderInspector();
+  renderUserPanel();
   updateSseBadge("synced", "NO RUNS");
 }
 
@@ -1018,6 +1048,18 @@ function syncCompareHeader() {
 }
 
 function renderHeaderAndStages({ animateFlap = false } = {}) {
+  if (state.panelMode === "user") {
+    $("header-run-title").textContent = "Chain of Command";
+    $("header-run-title").title = "Chain of Command — Verified Multi-Agent Workspace";
+    $("header-run-meta").textContent = "Ask a question · Watch the live verification roadmap unfold step by step";
+    const cancelBtn = $("btn-cancel-run");
+    if (cancelBtn) {
+      const running = isRunActive(state.detail?.status?.state);
+      if (running && state.capabilities.can_cancel) cancelBtn.removeAttribute("hidden");
+      else cancelBtn.setAttribute("hidden", "");
+    }
+    return;
+  }
   if (state.activeView === "compare") {
     syncCompareHeader();
     return;
@@ -2524,8 +2566,904 @@ async function handleCancelActiveRun() {
   }
 }
 
+/* ---------- Dual-Panel Mode (User vs. Admin) & Behind-the-Scenes Roadmap ---------- */
+const SKILL_LABELS = {
+  quantitative_modeler: "Quantitative Modeler",
+  constraint_verifier: "Constraint Verifier",
+  tradeoff_architect: "Tradeoff Architect",
+  evidence_extractor: "Evidence Extractor",
+  adversarial_critic: "Adversarial Critic",
+};
+
+const SOURCE_LABELS = {
+  PYTHON_SANDBOX: "Python Sandbox",
+  Z3_SOLVER: "Z3 Logic Solver",
+  FILE: "Workspace File",
+  WEB_SEARCH: "Web Search",
+  WEB_FETCH: "Web Fetch",
+};
+
+function humanizeSkill(skill) {
+  const key = String(skill || "").trim().toLowerCase();
+  if (SKILL_LABELS[key]) return SKILL_LABELS[key];
+  return key
+    ? key
+        .split("_")
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(" ")
+    : "Specialist";
+}
+
+function computeTaskWaves(tasks) {
+  const byId = new Map((tasks || []).map((t) => [t.task_id, t]));
+  const memo = new Map();
+  const depthOf = (tid, seen = new Set()) => {
+    if (memo.has(tid)) return memo.get(tid);
+    if (seen.has(tid)) return 0;
+    seen.add(tid);
+    const t = byId.get(tid);
+    const deps = (t?.depends_on || []).filter((d) => byId.has(d));
+    const d = deps.length === 0 ? 0 : 1 + Math.max(...deps.map((x) => depthOf(x, new Set(seen))));
+    memo.set(tid, d);
+    return d;
+  };
+  const waves = new Map();
+  for (const t of tasks || []) {
+    const w = depthOf(t.task_id);
+    if (!waves.has(w)) waves.set(w, []);
+    waves.get(w).push(t);
+  }
+  return waves;
+}
+
+function switchPanelMode(mode, { persist = true, adminView = null } = {}) {
+  const next = mode === "admin" ? "admin" : "user";
+  state.panelMode = next;
+  document.body.dataset.panel = next;
+
+  if (persist) {
+    try {
+      window.localStorage.setItem("coc_observatory_panel", next);
+    } catch {
+      // ignore storage failures
+    }
+  }
+
+  document.querySelectorAll(".panel-switch-btn").forEach((btn) => {
+    const active = btn.dataset.panelMode === next;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+
+  if (next === "admin") {
+    closeAllDrawers();
+    if (adminView) {
+      switchView(adminView);
+    } else {
+      syncWorkbenchLayout();
+      if (state.detail) {
+        renderHeaderAndStages({ animateFlap: false });
+        renderActiveView();
+        renderInspector();
+      } else {
+        renderEmptyState();
+      }
+    }
+  } else {
+    closeAllDrawers();
+    renderHeaderAndStages({ animateFlap: false });
+    renderUserRecentRuns();
+    renderUserPanel();
+  }
+  syncUrlState();
+}
+
+function renderUserRecentRuns() {
+  const wrap = $("user-recent-wrap");
+  const list = $("user-recent-list");
+  if (!wrap || !list) return;
+  const visibleRuns = state.runs.slice(0, 6);
+  if (visibleRuns.length === 0) {
+    wrap.setAttribute("hidden", "");
+    list.innerHTML = "";
+    return;
+  }
+  wrap.removeAttribute("hidden");
+  list.innerHTML = visibleRuns
+    .map((r) => {
+      const rid = String(r.run_id);
+      const active = rid === state.activeRunId;
+      const tone = statusTone(r.state);
+      const gate = state.gateCodeByRun.get(rid) || "--";
+      const label = (r.prompt_preview || rid).replace(/\s+/g, " ").trim();
+      const short = label.length > 44 ? `${label.slice(0, 43).trimEnd()}…` : label;
+      return `
+        <button
+          type="button"
+          class="user-recent-chip${active ? " active" : ""}"
+          data-user-pick-run="${escapeHtml(rid)}"
+          title="${escapeHtml(label)}"
+        >
+          <span class="user-recent-dot dot-${escapeHtml(tone)}" aria-hidden="true"></span>
+          <code>${escapeHtml(gate)}</code>
+          <span class="user-recent-chip-text">${escapeHtml(short)}</span>
+        </button>`;
+    })
+    .join("");
+}
+
+function renderRoadmapNodeGlyph(stageState, stepNum) {
+  if (stageState === "done") {
+    return '<svg class="ic ic-sm" aria-hidden="true"><use href="#ic-check"/></svg>';
+  }
+  if (stageState === "fault") {
+    return '<svg class="ic ic-sm" aria-hidden="true"><use href="#ic-cross"/></svg>';
+  }
+  if (stageState === "warn") {
+    return '<svg class="ic ic-sm" aria-hidden="true"><use href="#ic-loop"/></svg>';
+  }
+  return String(stepNum);
+}
+
+function buildUserRoadmapHtml(detail) {
+  const status = detail.status || {};
+  const snap = detail.snapshot || {};
+  const events = detail.events || [];
+  const messages = detail.messages || [];
+  const audit = detail.prose_audit || null;
+
+  const runState = String(status.state || "PENDING").toUpperCase();
+  const isBaseline = String(status.run_type || "team").toLowerCase() === "baseline";
+  const running = isRunActive(runState);
+  const failed = runState === "FAILED" || runState === "CANCELLED";
+
+  const tasks = snap.tasks || [];
+  const promptFacts = (snap.prompt_facts || []).filter((p) => p.id !== "P0");
+  const constraints = snap.constraints || [];
+  const evidence = snap.evidence || [];
+  const figures = snap.figures || [];
+  const rejections = snap.rejections || [];
+  const patches = snap.patches || [];
+  const backups = detail.backups || [];
+
+  // Count tool types used from real SCADG evidence or baseline tool events
+  const toolCounts = new Map();
+  for (const ev of evidence) {
+    const label = SOURCE_LABELS[String(ev.source_type || "").toUpperCase()] || ev.source_type || "Tool";
+    toolCounts.set(label, (toolCounts.get(label) || 0) + 1);
+  }
+  if (isBaseline && toolCounts.size === 0) {
+    for (const ev of events) {
+      if (ev.type === "baseline_tool_call") {
+        const tname = String(ev.payload?.tool || "tool");
+        toolCounts.set(tname, (toolCounts.get(tname) || 0) + 1);
+      }
+    }
+  }
+  const toolBadgesHtml = [...toolCounts.entries()]
+    .map(([label, n]) => `<span class="roadmap-chip chip-live">${escapeHtml(label)} ×${n}</span>`)
+    .join("");
+
+  if (isBaseline) {
+    const hasTools = toolCounts.size > 0 || evidence.length > 0;
+    const hasAnswer = Boolean(detail.final_answer);
+    const s1 = running && !hasTools && !hasAnswer ? "active" : "done";
+    const s2 =
+      hasAnswer || runState === "COMPLETED"
+        ? "done"
+        : running && hasTools
+          ? "active"
+          : failed
+            ? "fault"
+            : "pending";
+    const s3 =
+      hasAnswer && runState === "COMPLETED"
+        ? "done"
+        : failed
+          ? "fault"
+          : running && hasTools
+            ? "active"
+            : "pending";
+
+    const stages = [
+      {
+        num: 1,
+        state: s1,
+        title: "Single-Agent Prompt Intake",
+        badge: s1 === "done" ? "Ready" : "Starting…",
+        desc: "Running the fair Single-Agent Baseline with direct access to workspace files and the Python sandbox.",
+        extra: `<div class="roadmap-chips"><span class="roadmap-chip">Model: ${escapeHtml(status.model || "default")}</span><span class="roadmap-chip">${formatNumber(status.llm_calls)} LLM turn${status.llm_calls === 1 ? "" : "s"}</span></div>`,
+      },
+      {
+        num: 2,
+        state: s2,
+        title: "Tool Execution Loop",
+        badge: hasTools ? `${evidence.length || toolCounts.size} tool step${(evidence.length || toolCounts.size) === 1 ? "" : "s"}` : running ? "Working…" : "Direct answer",
+        desc: hasTools
+          ? "Executed sandbox scripts and file inspections inside a single ReAct loop (no peer review or verification gate)."
+          : "Answered directly without invoking external tool calls.",
+        extra: toolBadgesHtml ? `<div class="roadmap-chips">${toolBadgesHtml}</div>` : "",
+      },
+      {
+        num: 3,
+        state: s3,
+        title: "Final Response & Symmetric Audit",
+        badge:
+          audit && audit.unbacked_figures_count === 0
+            ? "0 Unbacked"
+            : audit
+              ? `${audit.unbacked_figures_count} Unbacked`
+              : running
+                ? "Writing…"
+                : runState,
+        desc: audit
+          ? `Prose auditor checked ${audit.extracted_figures_count} figure${audit.extracted_figures_count === 1 ? "" : "s"} and found ${audit.unbacked_figures_count} unbacked number${audit.unbacked_figures_count === 1 ? "" : "s"}.`
+          : running
+            ? "Drafting final response…"
+            : "Run completed.",
+        extra:
+          audit?.unbacked_figures?.length
+            ? `<div class="roadmap-callout">Unbacked figures flagged by symmetric auditor: <strong>${escapeHtml(audit.unbacked_figures.join(", "))}</strong></div>`
+            : "",
+      },
+    ];
+
+    return stages
+      .map(
+        (st) => `
+      <li class="roadmap-step is-${st.state}">
+        <div class="roadmap-node">${renderRoadmapNodeGlyph(st.state, st.num)}</div>
+        <div class="roadmap-body">
+          <div class="roadmap-step-head">
+            <h4 class="roadmap-step-title">${escapeHtml(st.title)}</h4>
+            <span class="${st.state === "done" ? "badge badge-verified" : st.state === "active" ? "badge badge-live" : st.state === "fault" ? "badge badge-fault" : "badge"}">${escapeHtml(st.badge)}</span>
+          </div>
+          <p class="roadmap-step-desc">${escapeHtml(st.desc)}</p>
+          ${st.extra || ""}
+        </div>
+      </li>`,
+      )
+      .join("");
+  }
+
+  // ---- Multi-Agent Team 4-Stage Behind-the-Scenes Roadmap ----
+  const waves = computeTaskWaves(tasks);
+  const waveCount = waves.size;
+  const verifiedTasks = tasks.filter((t) => String(t.status || "").toUpperCase() === "VERIFIED").length;
+  const activeTasks = tasks.filter((t) =>
+    ["RUNNING", "REWORK"].includes(String(t.status || "").toUpperCase()),
+  ).length;
+  const hasPlan = tasks.length > 0 || promptFacts.length > 0;
+  const allTasksSettled =
+    tasks.length > 0 &&
+    tasks.every((t) =>
+      ["VERIFIED", "BACKED_OFF", "FAILED", "CANCELLED"].includes(String(t.status || "").toUpperCase()),
+    );
+  const hasAnswer = Boolean(detail.final_answer);
+
+  // Stage 1: Planning & Locking Rules
+  const s1State = hasPlan || !running ? (failed && !hasPlan ? "fault" : "done") : "active";
+  const s1Badge =
+    s1State === "fault"
+      ? "Planning Failed"
+      : s1State === "active"
+        ? "Planning…"
+        : tasks.length > 0
+          ? `${tasks.length} Task${tasks.length === 1 ? "" : "s"} · ${waveCount} Wave${waveCount === 1 ? "" : "s"}`
+          : "Facts Locked";
+  const s1Desc =
+    s1State === "fault"
+      ? "Lead Architect could not complete planning (check your model API key or provider settings in Model & Options)."
+      : s1State === "active"
+        ? "Lead Architect is analyzing your prompt, checking which work can run in parallel, and locking immutable facts and constraints."
+        : tasks.length > 1
+          ? `Lead Architect split your prompt into ${tasks.length} scoped specialist tasks across ${waveCount} execution wave${waveCount === 1 ? "" : "s"}, locking ${promptFacts.length} prompt fact${promptFacts.length === 1 ? "" : "s"} and ${constraints.length} hard rule${constraints.length === 1 ? "" : "s"}.`
+          : `Lead Architect kept this prompt unified (${tasks.length || 1} focused track) and locked ${promptFacts.length} prompt fact${promptFacts.length === 1 ? "" : "s"} and ${constraints.length} constraint${constraints.length === 1 ? "" : "s"}.`;
+
+  const lockedChips = [
+    ...promptFacts.slice(0, 3).map((pf) => {
+      const q = String(pf.quote || "").trim();
+      const short = q.length > 62 ? `${q.slice(0, 61).trimEnd()}…` : q;
+      return `<span class="roadmap-chip" title="${escapeHtml(q)}"><strong>@${escapeHtml(pf.id)}</strong> ${escapeHtml(short)}</span>`;
+    }),
+    ...constraints.slice(0, 2).map(
+      (c) =>
+        `<span class="roadmap-chip chip-verified"><strong>Rule @${escapeHtml(c.id)}:</strong> ${escapeHtml(c.expression_py || c.description || "")}</span>`,
+    ),
+  ].join("");
+
+  // Stage 2: Specialist Execution & Offline Tools
+  let s2State = "pending";
+  if (allTasksSettled || hasAnswer || runState === "COMPLETED") s2State = "done";
+  else if (failed) s2State = hasPlan ? "fault" : "pending";
+  else if (hasPlan || runState === "RUNNING" || activeTasks > 0) s2State = "active";
+
+  const s2Badge =
+    s2State === "active"
+      ? activeTasks > 0
+        ? `${activeTasks} Running`
+        : "Executing…"
+      : tasks.length > 0
+        ? `${verifiedTasks}/${tasks.length} Verified`
+        : evidence.length > 0
+          ? `${evidence.length} Proofs`
+          : "Waiting";
+
+  const s2Desc =
+    s2State === "pending"
+      ? "Specialists will spin up automatically once the Lead Architect finishes planning."
+      : s2State === "active"
+        ? "Specialists are running in parallel, executing Python/Z3 calculations in the isolated offline sandbox and reading workspace files."
+        : `Specialists finished ${verifiedTasks} of ${tasks.length} task${tasks.length === 1 ? "" : "s"}, producing ${evidence.length} hashed tool proof${evidence.length === 1 ? "" : "s"} and ${figures.length} tracked figure${figures.length === 1 ? "" : "s"}.`;
+
+  const taskCardsHtml =
+    tasks.length > 0
+      ? `<div class="roadmap-task-grid">${[...waves.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .flatMap(([waveIdx, list]) =>
+            list.map((t) => {
+              const tst = String(t.status || "PENDING").toUpperCase();
+              const tone = statusTone(tst);
+              const friendlyStatus =
+                tst === "VERIFIED"
+                  ? t.rework_count > 0
+                    ? `Verified (${t.rework_count} rework)`
+                    : "Verified"
+                  : tst === "RUNNING"
+                    ? "Working…"
+                    : tst === "REWORK"
+                      ? "Auto-Fixing…"
+                      : tst === "BACKED_OFF"
+                        ? "Backed Off"
+                        : tst;
+              return `
+                <div class="roadmap-task-card task-${escapeHtml(tone)}">
+                  <div class="roadmap-task-top">
+                    <span class="roadmap-task-id">WAVE ${waveIdx + 1} · ${escapeHtml(t.task_id)}</span>
+                    <span class="${badgeClassForStatus(tst)}">${escapeHtml(friendlyStatus)}</span>
+                  </div>
+                  <div class="roadmap-task-title">${escapeHtml(t.title || t.objective || t.task_id)}</div>
+                  <div class="roadmap-task-meta">${escapeHtml(humanizeSkill(t.meta_skill))}${t.owner_globs?.length ? ` · Files: ${escapeHtml(t.owner_globs.join(", "))}` : ""}</div>
+                </div>`;
+            }),
+          )
+          .join("")}</div>`
+      : "";
+
+  const peerHighlights = messages
+    .filter((m) => String(m.intent || "").toUpperCase() !== "REWORK_TICKET")
+    .slice(0, 2)
+    .map((m) => {
+      const txt = String(m.payload || "").trim();
+      const short = txt.length > 130 ? `${txt.slice(0, 129).trimEnd()}…` : txt;
+      return `<div class="roadmap-callout callout-info"><strong>Peer Handoff (${escapeHtml(m.from_agent)} → ${escapeHtml(m.to_agent)}):</strong> ${escapeHtml(short)}</div>`;
+    })
+    .join("");
+
+  // Stage 3: Two-Stage Verification Gate & Safe Edits
+  let s3State = "pending";
+  if (hasAnswer || runState === "COMPLETED") s3State = rejections.length > 0 && failed ? "warn" : "done";
+  else if (runState === "AUDITING" || rejections.length > 0) s3State = running ? "active" : failed ? "fault" : "done";
+  else if (allTasksSettled) s3State = "done";
+
+  const appliedPatches = patches.filter((p) => p.applied);
+  const s3Badge =
+    s3State === "pending"
+      ? "Waiting"
+      : s3State === "active"
+        ? "Auditing…"
+        : rejections.length > 0
+          ? `${rejections.length} Caught & Fixed`
+          : "Passed Cleanly";
+
+  const s3Desc =
+    s3State === "pending"
+      ? "Pure-code Stage 3A and 3 persuasion-stripped blind auditors will inspect every number, unit, URL, and patch before finalizing."
+      : rejections.length > 0
+        ? `Pure-code Stage 3A caught ${rejections.length} unbacked defect${rejections.length === 1 ? "" : "s"} and triggered bounded rework so zero bad numbers leaked into your answer.`
+        : "Every figure, unit, constraint, and claim passed pure-code math replay and blind audit review on the first pass.";
+
+  const rejCallouts = rejections
+    .slice(0, 2)
+    .map((r) => {
+      const ev = String(r.concrete_evidence || "").trim();
+      const short = ev.length > 150 ? `${ev.slice(0, 149).trimEnd()}…` : ev;
+      return `<div class="roadmap-callout"><strong>Caught by ${escapeHtml(r.auditor_name || "Stage 3A")}:</strong> ${escapeHtml(short)}</div>`;
+    })
+    .join("");
+
+  const patchCallout =
+    appliedPatches.length > 0
+      ? `<div class="roadmap-callout callout-ok"><strong>Safe Workspace Update:</strong> Applied verified patch to ${appliedPatches
+          .map((p) => `<code>${escapeHtml(p.relative_path)}</code>`)
+          .join(", ")}${backups.length > 0 ? " · Automatic pre-edit backup saved for rollback." : "."}</div>`
+      : "";
+
+  // Stage 4: Clean Verified Answer
+  let s4State = "pending";
+  if (hasAnswer && !running) s4State = audit && audit.unbacked_figures_count > 0 ? "warn" : "done";
+  else if (failed) s4State = "fault";
+  else if (runState === "SYNTHESIZING" || (running && allTasksSettled)) s4State = "active";
+
+  const s4Badge =
+    s4State === "pending"
+      ? "Waiting"
+      : s4State === "active"
+        ? "Synthesizing…"
+        : failed
+          ? runState
+          : audit && audit.unbacked_figures_count === 0
+            ? "0 Unbacked · Verified"
+            : audit
+              ? `${audit.unbacked_figures_count} Unbacked`
+              : "Ready";
+
+  const s4Desc =
+    s4State === "pending"
+      ? "Once all tasks pass verification, the Synthesizer compiles one clean single-voice answer."
+      : s4State === "active"
+        ? "Compiling one clean answer from verified SCADG nodes only and running the final Post-Synthesis Diff check…"
+        : failed
+          ? status.error || "Execution stopped before finalizing an answer."
+          : audit
+            ? `Final answer compiled from verified facts only: ${audit.extracted_figures_count} figure${audit.extracted_figures_count === 1 ? "" : "s"} audited, ${audit.unbacked_figures_count} unbacked, ${audit.assumption_markers} assumption${audit.assumption_markers === 1 ? "" : "s"}, ${audit.gap_markers} knowledge gap${audit.gap_markers === 1 ? "" : "s"}.`
+            : "Verified single-voice answer is ready below.";
+
+  const stages = [
+    {
+      num: 1,
+      state: s1State,
+      title: "1. Understand Prompt & Lock Rules",
+      badge: s1Badge,
+      desc: s1Desc,
+      extra: lockedChips ? `<div class="roadmap-chips">${lockedChips}</div>` : "",
+    },
+    {
+      num: 2,
+      state: s2State,
+      title: "2. Parallel Specialist Teamwork & Sandbox Tools",
+      badge: s2Badge,
+      desc: s2Desc,
+      extra: `${toolBadgesHtml ? `<div class="roadmap-chips">${toolBadgesHtml}</div>` : ""}${taskCardsHtml}${peerHighlights ? `<div class="roadmap-callout-list">${peerHighlights}</div>` : ""}`,
+    },
+    {
+      num: 3,
+      state: s3State,
+      title: "3. Pure-Code & Blind Audit Gate",
+      badge: s3Badge,
+      desc: s3Desc,
+      extra:
+        rejCallouts || patchCallout
+          ? `<div class="roadmap-callout-list">${rejCallouts}${patchCallout}</div>`
+          : "",
+    },
+    {
+      num: 4,
+      state: s4State,
+      title: "4. Verified Single-Voice Answer",
+      badge: s4Badge,
+      desc: s4Desc,
+      extra: "",
+    },
+  ];
+
+  return stages
+    .map(
+      (st) => `
+    <li class="roadmap-step is-${st.state}">
+      <div class="roadmap-node">${renderRoadmapNodeGlyph(st.state, st.num)}</div>
+      <div class="roadmap-body">
+        <div class="roadmap-step-head">
+          <h4 class="roadmap-step-title">${escapeHtml(st.title)}</h4>
+          <span class="${st.state === "done" ? "badge badge-verified" : st.state === "active" ? "badge badge-live" : st.state === "warn" ? "badge badge-warn" : st.state === "fault" ? "badge badge-fault" : "badge"}">${escapeHtml(st.badge)}</span>
+        </div>
+        <p class="roadmap-step-desc">${escapeHtml(st.desc)}</p>
+        ${st.extra || ""}
+      </div>
+    </li>`,
+    )
+    .join("");
+}
+
+function renderUserProofDrawer() {
+  const drawer = $("user-proof-drawer");
+  if (!drawer) return;
+  const nid = state.userProofNodeId;
+  if (!nid || !state.nodeIndex.has(nid)) {
+    drawer.setAttribute("hidden", "");
+    drawer.innerHTML = "";
+    return;
+  }
+  const entry = state.nodeIndex.get(nid);
+  const r = entry.raw || {};
+  const upIds = [...(state.adjUpstream.get(nid) || [])];
+
+  let summary = "";
+  let codeBlock = "";
+  if (entry.kind === "figure") {
+    summary = `<strong>${escapeHtml(r.raw_text || r.value)}</strong> (${escapeHtml(r.metric || "metric")} · ${escapeHtml(r.origin || "VERIFIED")} · ${escapeHtml(r.unit || "unitless")})`;
+    // Also grab backing sandbox code/stdout if linked to an Evidence node!
+    for (const uid of upIds) {
+      const upEntry = state.nodeIndex.get(uid);
+      if (upEntry?.kind === "evidence") {
+        const er = upEntry.raw || {};
+        if (er.code || er.quote_or_stdout) {
+          codeBlock = `${er.code ? `# Executed ${er.source_type || "Sandbox"} Script (${uid})\n${er.code}\n\n` : ""}# Verified Output\n${er.quote_or_stdout || ""}`;
+          break;
+        }
+      }
+    }
+  } else if (entry.kind === "evidence") {
+    summary = `<strong>${escapeHtml(SOURCE_LABELS[String(r.source_type || "").toUpperCase()] || r.source_type || "Evidence")}</strong> · ${escapeHtml(r.locator || r.url || "")}`;
+    if (r.code || r.quote_or_stdout) {
+      codeBlock = `${r.code ? `${r.code}\n\n# Output:\n` : ""}${r.quote_or_stdout || ""}`;
+    }
+  } else if (entry.kind === "assumption") {
+    summary = `<strong>Explicit Assumption (${escapeHtml(r.variable || nid)}):</strong> ${escapeHtml(r.assumed_value_or_range || "")}${r.sensitivity_threshold ? `<br/><strong>Decision Flip Threshold:</strong> ${escapeHtml(r.sensitivity_threshold)}` : ""}`;
+  } else if (entry.kind === "prompt_fact") {
+    summary = `<strong>Locked Prompt Fact:</strong> "${escapeHtml(r.quote || "")}"`;
+  } else if (entry.kind === "decision") {
+    summary = `<strong>Decision:</strong> ${escapeHtml(r.action || "")}`;
+  } else if (entry.kind === "claim") {
+    summary = `<strong>${escapeHtml(r.epistemic_tier || "Claim")}:</strong> ${escapeHtml(r.text || "")}`;
+  } else if (entry.kind === "constraint") {
+    summary = `<strong>Hard Rule:</strong> <code>${escapeHtml(r.expression_py || "")}</code> — ${escapeHtml(r.description || "")}`;
+  }
+
+  drawer.innerHTML = `
+    <div class="user-proof-head">
+      <span class="user-proof-title">Verified Proof · @${escapeHtml(nid)} <span class="${badgeClassForStatus(r.status || "VERIFIED")}">${escapeHtml(r.status || "VERIFIED")}</span></span>
+      <div class="user-answer-actions">
+        <button type="button" class="btn-inline-action" data-open-node-admin="${escapeHtml(nid)}">
+          <span>Deep-Inspect in Admin</span>
+          <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+        </button>
+        <button type="button" class="btn-inline-action" id="btn-user-proof-close">
+          <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-cross"/></svg>
+          <span>Close</span>
+        </button>
+      </div>
+    </div>
+    <div class="user-proof-body">${summary}</div>
+    ${codeBlock ? `<pre class="user-proof-code">${escapeHtml(codeBlock.trim())}</pre>` : ""}
+  `;
+  drawer.removeAttribute("hidden");
+  $("btn-user-proof-close")?.addEventListener("click", () => {
+    state.userProofNodeId = null;
+    renderUserProofDrawer();
+  });
+}
+
+function renderUserPanel() {
+  const area = $("user-result-area");
+  if (!area) return;
+  const detail = state.detail;
+  if (!detail) {
+    area.setAttribute("hidden", "");
+    return;
+  }
+  area.removeAttribute("hidden");
+
+  const status = detail.status || {};
+  const snap = detail.snapshot || {};
+  const audit = detail.prose_audit || null;
+  const runState = String(status.state || "PENDING").toUpperCase();
+  const running = isRunActive(runState);
+  const failed = runState === "FAILED" || runState === "CANCELLED";
+  const gate = state.gateCodeByRun.get(detail.run_id) || "--";
+
+  if ($("user-run-gate")) $("user-run-gate").textContent = gate;
+  if ($("user-active-prompt")) {
+    $("user-active-prompt").textContent = detail.prompt || detail.run_id;
+  }
+  if ($("user-active-meta")) {
+    const modeLbl =
+      String(status.run_type || "team").toLowerCase() === "baseline"
+        ? "Single-Agent Baseline"
+        : "Multi-Agent Team";
+    const meta = [
+      modeLbl,
+      status.model || "default model",
+      running ? `Live · ${status.phase || runState}` : formatLatency(detail.latency_sec),
+      `${status.llm_calls ?? 0} calls`,
+    ];
+    $("user-active-meta").textContent = meta.join(" · ");
+  }
+
+  const badge = $("user-live-badge");
+  if (badge) {
+    badge.className = badgeClassForStatus(runState);
+    if (running) {
+      badge.textContent = `LIVE · ${Math.round((status.progress || 0) * 100)}%`;
+    } else if (runState === "COMPLETED" && audit && audit.unbacked_figures_count === 0) {
+      badge.textContent = "VERIFIED · 0 UNBACKED";
+    } else if (runState === "COMPLETED" && audit) {
+      badge.className = "badge badge-fault";
+      badge.textContent = `${audit.unbacked_figures_count} UNBACKED`;
+    } else {
+      badge.textContent = runState;
+    }
+  }
+
+  const stopBtn = $("btn-user-cancel");
+  if (stopBtn) {
+    if (running && state.capabilities.can_cancel) stopBtn.removeAttribute("hidden");
+    else stopBtn.setAttribute("hidden", "");
+  }
+
+  const pct = running
+    ? Math.max(8, Math.min(96, Math.round((status.progress || 0) * 100)))
+    : runState === "COMPLETED"
+      ? 100
+      : Math.max(15, Math.round((status.progress || 0) * 100));
+  const fill = $("user-progress-fill");
+  if (fill) {
+    fill.style.width = `${pct}%`;
+    fill.classList.toggle("is-live", running);
+    fill.classList.toggle("is-fault", failed);
+  }
+
+  const errBanner = $("user-error-banner");
+  if (errBanner) {
+    if (failed) {
+      errBanner.innerHTML = `<strong>${escapeHtml(runState)}:</strong> ${escapeHtml(status.error || "Run stopped before completion.")}`;
+      errBanner.removeAttribute("hidden");
+    } else {
+      errBanner.setAttribute("hidden", "");
+      errBanner.innerHTML = "";
+    }
+  }
+
+  // Roadmap steps
+  const stepsEl = $("user-roadmap-steps");
+  if (stepsEl) {
+    stepsEl.innerHTML = buildUserRoadmapHtml(detail);
+    if (state.userRoadmapCollapsed) stepsEl.setAttribute("hidden", "");
+    else stepsEl.removeAttribute("hidden");
+  }
+  if ($("user-roadmap-toggle-label")) {
+    $("user-roadmap-toggle-label").textContent = state.userRoadmapCollapsed
+      ? "Expand Roadmap"
+      : "Collapse Roadmap";
+  }
+
+  // Trust badges strip
+  const trustEl = $("user-trust-badges");
+  if (trustEl) {
+    const chips = [];
+    if (audit) {
+      const clean = audit.unbacked_figures_count === 0 && audit.unverified_urls_count === 0;
+      chips.push(
+        `<span class="badge ${clean ? "badge-verified" : "badge-fault"}">${audit.unbacked_figures_count}/${audit.extracted_figures_count} unbacked numbers</span>`,
+      );
+      if (audit.assumption_markers > 0) {
+        chips.push(
+          `<span class="badge badge-warn">${audit.assumption_markers} assumption${audit.assumption_markers === 1 ? "" : "s"}</span>`,
+        );
+      }
+      if (audit.gap_markers > 0) {
+        chips.push(
+          `<span class="badge">${audit.gap_markers} knowledge gap${audit.gap_markers === 1 ? "" : "s"}</span>`,
+        );
+      }
+    }
+    const appliedN = (snap.patches || []).filter((p) => p.applied).length;
+    if (appliedN > 0) {
+      chips.push(
+        `<span class="badge badge-verified">${appliedN} file${appliedN === 1 ? "" : "s"} patched</span>`,
+      );
+    }
+    if ((detail.backups || []).length > 0) {
+      chips.push('<span class="badge">Rollback Backup Ready</span>');
+    }
+    trustEl.innerHTML = chips.join("");
+  }
+
+  // Deliverables strip inside User answer card
+  const delivEl = $("user-deliverables");
+  const patches = snap.patches || [];
+  const diffs = detail.patch_diffs || {};
+  if (delivEl) {
+    if (patches.length > 0) {
+      delivEl.innerHTML = `
+        <h4 class="sub-heading">Modified Workspace Files (${patches.length})</h4>
+        <div class="anchor-chip-row">
+          ${patches
+            .map((p) => {
+              const d = diffs[p.patch_id] || {};
+              const stats = d.additions || d.deletions ? `+${d.additions ?? 0}/-${d.deletions ?? 0}` : "new";
+              return `
+                <button type="button" class="deliverable-chip" data-user-jump-patch="${escapeHtml(p.patch_id)}">
+                  <code>${escapeHtml(p.relative_path)}</code>
+                  <span class="mono-meta">${escapeHtml(stats)}</span>
+                  <span class="${p.applied ? "badge badge-verified" : "badge badge-warn"}">${p.applied ? "APPLIED" : "STAGED"}</span>
+                </button>`;
+            })
+            .join("")}
+        </div>`;
+      delivEl.removeAttribute("hidden");
+    } else {
+      delivEl.setAttribute("hidden", "");
+      delivEl.innerHTML = "";
+    }
+  }
+
+  // Show Blind A/B shortcut if a matched baseline/team pair exists for this prompt
+  const abBtn = $("btn-user-ab-jump");
+  if (abBtn) {
+    const pHash = detail.prompt_hash || "";
+    const hasMatch =
+      Boolean(pHash) &&
+      state.runs.some(
+        (r) =>
+          r.prompt_hash === pHash &&
+          String(r.run_type || "team").toLowerCase() !==
+            String(status.run_type || "team").toLowerCase(),
+      );
+    if (hasMatch || state.userPairedBaselineId) abBtn.removeAttribute("hidden");
+    else abBtn.setAttribute("hidden", "");
+  }
+
+  // Clean rendered answer (or live waiting message)
+  const ansEl = $("user-answer-markdown");
+  if (ansEl) {
+    if (detail.final_answer) {
+      ansEl.innerHTML = renderMarkdown(detail.final_answer, state.nodeIndex);
+    } else if (running) {
+      ansEl.innerHTML =
+        '<p class="state-muted">Your verified answer will appear right here as soon as all roadmap steps above finish passing audit checks…</p>';
+    } else {
+      ansEl.innerHTML =
+        '<p class="state-muted">No final answer was produced for this run. Switch to <strong>Admin</strong> to inspect the raw execution telemetry.</p>';
+    }
+  }
+
+  if (state.userProofNodeId && !state.nodeIndex.has(state.userProofNodeId)) {
+    state.userProofNodeId = null;
+  }
+  renderUserProofDrawer();
+}
+
+async function handleUserAskSubmit(event) {
+  event.preventDefault();
+  const input = $("user-prompt-input");
+  const errBox = $("user-launch-error");
+  const askBtn = $("btn-user-ask");
+  const askLbl = $("btn-user-ask-label");
+  errBox?.setAttribute("hidden", "");
+
+  const prompt = String(input?.value || "").trim();
+  if (!prompt) {
+    if (errBox) {
+      errBox.textContent = "Please type a question or task above before clicking Ask.";
+      errBox.removeAttribute("hidden");
+    }
+    input?.focus();
+    return;
+  }
+
+  if (!state.capabilities.can_launch) {
+    if (errBox) {
+      errBox.textContent =
+        "This Observatory is running in read-only mode. Start via `coc ui` or `coc serve --ui-port` to submit new live prompts (you can still click any Recent Run below to view its roadmap).";
+      errBox.removeAttribute("hidden");
+    }
+    return;
+  }
+
+  const payload = {
+    mode: state.userMode || "team",
+    prompt,
+    provider: String($("user-provider")?.value || "").trim() || undefined,
+    model: String($("user-model")?.value || "").trim() || undefined,
+    profile: String($("user-profile")?.value || "").trim() || undefined,
+    workspace_path: String($("user-workspace")?.value || "").trim() || undefined,
+    apply_patches: Boolean($("user-apply-patches")?.checked),
+    enable_web_search: Boolean($("user-web-search")?.checked),
+  };
+
+  if (askBtn) askBtn.disabled = true;
+  if (askLbl) askLbl.textContent = "Starting…";
+  try {
+    const res = await apiJson("/api/runs/launch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    state.userRoadmapCollapsed = false;
+    state.userProofNodeId = null;
+    state.userPairedBaselineId = res.baseline_run_id || null;
+    showToast(
+      res.mode === "ab_pair"
+        ? "A/B Race started — watching Team live roadmap!"
+        : "Run started — live behind-the-scenes roadmap active!",
+    );
+    await fetchRuns({ autoSelect: false });
+    if (res.primary_run_id) {
+      await selectRun(res.primary_run_id);
+      $("user-result-area")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  } catch (err) {
+    if (errBox) {
+      errBox.textContent = err.message;
+      errBox.removeAttribute("hidden");
+    }
+  } finally {
+    if (askBtn) askBtn.disabled = false;
+    if (askLbl) askLbl.textContent = "Ask";
+  }
+}
+
 /* ---------- Event Wiring ---------- */
 function wireEvents() {
+  // User / Admin Dual-Panel Switcher
+  document.querySelectorAll(".panel-switch-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchPanelMode(btn.dataset.panelMode));
+  });
+  $("btn-user-open-admin")?.addEventListener("click", () => switchPanelMode("admin"));
+  $("btn-user-inspect-admin")?.addEventListener("click", () =>
+    switchPanelMode("admin", { adminView: "verdict" }),
+  );
+  $("btn-user-ab-jump")?.addEventListener("click", () =>
+    switchPanelMode("admin", { adminView: "compare" }),
+  );
+
+  // User Panel Search Form & Options
+  $("user-prompt-form")?.addEventListener("submit", handleUserAskSubmit);
+  $("user-prompt-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("user-prompt-form")?.requestSubmit();
+    }
+  });
+  document.querySelectorAll(".user-mode-pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.userMode = pill.dataset.userMode || "team";
+      document.querySelectorAll(".user-mode-pill").forEach((p) => {
+        p.classList.toggle("active", p === pill);
+      });
+    });
+  });
+  $("btn-user-settings-toggle")?.addEventListener("click", () => {
+    const tray = $("user-settings-tray");
+    const btn = $("btn-user-settings-toggle");
+    if (!tray || !btn) return;
+    const isHidden = tray.hasAttribute("hidden");
+    if (isHidden) {
+      tray.removeAttribute("hidden");
+      btn.setAttribute("aria-expanded", "true");
+    } else {
+      tray.setAttribute("hidden", "");
+      btn.setAttribute("aria-expanded", "false");
+    }
+  });
+  const syncProfileForProvider = (providerEl, profileEl) => {
+    if (!providerEl || !profileEl) return;
+    const prov = String(providerEl.value || "").trim().toLowerCase();
+    if (prov === "ollama") profileEl.value = "low_mem";
+    else if (prov === "vllm" || prov === "sglang") profileEl.value = "slm";
+    else profileEl.value = "standard";
+  };
+  $("user-provider")?.addEventListener("change", () =>
+    syncProfileForProvider($("user-provider"), $("user-profile")),
+  );
+  $("launch-provider")?.addEventListener("change", () =>
+    syncProfileForProvider($("launch-provider"), $("launch-profile")),
+  );
+  $("btn-user-toggle-roadmap")?.addEventListener("click", () => {
+    state.userRoadmapCollapsed = !state.userRoadmapCollapsed;
+    const btn = $("btn-user-toggle-roadmap");
+    if (btn) btn.setAttribute("aria-expanded", state.userRoadmapCollapsed ? "false" : "true");
+    renderUserPanel();
+  });
+  $("btn-user-cancel")?.addEventListener("click", handleCancelActiveRun);
+  $("btn-user-copy-answer")?.addEventListener("click", async () => {
+    if (state.detail?.final_answer && navigator.clipboard) {
+      await navigator.clipboard.writeText(state.detail.final_answer);
+      showToast("Final answer copied to clipboard");
+    }
+  });
+
   // Theme switch
   $("btn-theme-toggle")?.addEventListener("click", () => {
     applyTheme(state.theme === "dark" ? "light" : "dark");
@@ -2561,8 +3499,13 @@ function wireEvents() {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       closeAllDrawers();
+      if (state.userProofNodeId) {
+        state.userProofNodeId = null;
+        renderUserProofDrawer();
+      }
       return;
     }
+    if (state.panelMode !== "admin") return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = String(e.target?.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) {
@@ -2715,6 +3658,33 @@ function wireEvents() {
       return;
     }
 
+    const userPickRun = e.target.closest("[data-user-pick-run]");
+    if (userPickRun) {
+      state.userProofNodeId = null;
+      selectRun(userPickRun.dataset.userPickRun);
+      return;
+    }
+
+    const userOpenNodeAdmin = e.target.closest("[data-open-node-admin]");
+    if (userOpenNodeAdmin) {
+      const nid = userOpenNodeAdmin.dataset.openNodeAdmin;
+      state.inspectedNodeId = nid;
+      switchPanelMode("admin", { adminView: "scadg" });
+      inspectNode(nid);
+      return;
+    }
+
+    const userJumpPatch = e.target.closest("[data-user-jump-patch]");
+    if (userJumpPatch) {
+      const pid = userJumpPatch.dataset.userJumpPatch;
+      state.highlightedPatchId = pid;
+      switchPanelMode("admin", { adminView: "rework" });
+      requestAnimationFrame(() => {
+        document.getElementById(`diff-card-${pid}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      return;
+    }
+
     const runBtn = e.target.closest("[data-run-id]");
     if (runBtn) {
       state.pendingDeleteRunId = null;
@@ -2724,7 +3694,13 @@ function wireEvents() {
 
     const citeBtn = e.target.closest("[data-cite-id]");
     if (citeBtn) {
-      inspectNode(citeBtn.dataset.citeId);
+      if (state.panelMode === "user") {
+        state.userProofNodeId = citeBtn.dataset.citeId;
+        renderUserProofDrawer();
+        $("user-proof-drawer")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } else {
+        inspectNode(citeBtn.dataset.citeId);
+      }
       return;
     }
 
@@ -2868,6 +3844,31 @@ async function init() {
     savedTheme = "light";
   }
   applyTheme(savedTheme);
+
+  const params = new URLSearchParams(window.location.search);
+  const requestedPanel = (params.get("panel") || "").toLowerCase();
+  const requestedTab = (params.get("tab") || "").toLowerCase();
+  let initialPanel = "user";
+  if (requestedPanel === "admin" || ["dag", "scadg", "comms", "rework", "compare"].includes(requestedTab)) {
+    initialPanel = "admin";
+  } else if (requestedPanel === "user") {
+    initialPanel = "user";
+  } else {
+    try {
+      const stored = window.localStorage.getItem("coc_observatory_panel");
+      if (stored === "admin" || stored === "user") initialPanel = stored;
+    } catch {
+      initialPanel = "user";
+    }
+  }
+  state.panelMode = initialPanel;
+  document.body.dataset.panel = initialPanel;
+  document.querySelectorAll(".panel-switch-btn").forEach((btn) => {
+    const active = btn.dataset.panelMode === initialPanel;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+
   if (window.innerWidth <= 820) {
     $("verdict-prompt-body")?.setAttribute("hidden", "");
     $("btn-prompt-toggle")?.setAttribute("aria-expanded", "false");
@@ -2876,6 +3877,8 @@ async function init() {
   wireEvents();
   await fetchCapabilities();
   await fetchRuns({ autoSelect: true });
+  renderHeaderAndStages({ animateFlap: false });
+  renderUserPanel();
 }
 
 init();

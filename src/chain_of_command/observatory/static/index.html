@@ -72,6 +72,15 @@
       <symbol id="ic-trash" viewBox="0 0 24 24">
         <path d="M4 6h16M9 6V4h6v2M7 6l1 14h8l1-14M10 10v6M14 10v6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter"/>
       </symbol>
+      <symbol id="ic-user" viewBox="0 0 24 24">
+        <circle cx="12" cy="8.5" r="3.6" fill="none" stroke="currentColor" stroke-width="2.1"/>
+        <path d="M5 19.5c0-3.5 3.1-5.8 7-5.8s7 2.3 7 5.8" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square"/>
+      </symbol>
+      <symbol id="ic-sliders" viewBox="0 0 24 24">
+        <path d="M4 7h16M4 17h16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square"/>
+        <rect x="7" y="4.5" width="4" height="5" fill="currentColor"/>
+        <rect x="13" y="14.5" width="4" height="5" fill="currentColor"/>
+      </symbol>
     </defs>
   </svg>
 
@@ -81,7 +90,7 @@
       <button
         type="button"
         id="btn-concourse-toggle"
-        class="btn-picto mobile-only"
+        class="btn-picto mobile-only admin-only-ctrl"
         aria-label="Toggle run archive"
         aria-controls="concourse-rail"
         aria-expanded="false"
@@ -103,6 +112,29 @@
       <span id="header-verdict-text">IDLE</span>
     </span>
 
+    <div class="panel-switcher" role="group" aria-label="Workspace mode">
+      <button
+        type="button"
+        id="btn-mode-user"
+        class="panel-switch-btn active"
+        data-panel-mode="user"
+        aria-pressed="true"
+      >
+        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-user"/></svg>
+        <span>User</span>
+      </button>
+      <button
+        type="button"
+        id="btn-mode-admin"
+        class="panel-switch-btn"
+        data-panel-mode="admin"
+        aria-pressed="false"
+      >
+        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-sliders"/></svg>
+        <span>Admin</span>
+      </button>
+    </div>
+
     <div class="sign-right">
 
       <button type="button" id="btn-cancel-run" class="btn-sign btn-danger" aria-label="Cancel active run" hidden>
@@ -110,7 +142,7 @@
         <span>Cancel Run</span>
       </button>
 
-      <button type="button" id="btn-launch-open" class="btn-sign btn-primary" aria-label="Launch verification run">
+      <button type="button" id="btn-launch-open" class="btn-sign btn-primary admin-only-ctrl" aria-label="Launch verification run">
         <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-plus"/></svg></span>
         <span>Launch Run</span>
       </button>
@@ -118,7 +150,7 @@
       <button
         type="button"
         id="btn-inspector-toggle"
-        class="btn-picto tablet-only"
+        class="btn-picto tablet-only admin-only-ctrl"
         aria-label="Toggle proof plate inspector"
         aria-controls="proof-rail"
         aria-expanded="false"
@@ -138,8 +170,195 @@
     </div>
   </header>
 
+  <!-- ====================================================================== -->
+  <!-- USER PANEL: Clean Prompt Bar + Live Behind-the-Scenes Roadmap          -->
+  <!-- ====================================================================== -->
+  <section id="user-panel" class="user-panel" aria-label="User prompt and live roadmap">
+    <div class="user-shell">
+      <!-- Hero Prompt Search Bar -->
+      <div class="user-hero">
+        <div class="user-hero-head">
+          <span class="user-eyebrow">VERIFIED MULTI-AGENT WORKSPACE</span>
+          <h2 class="user-hero-title">Ask anything. Watch every step verified live.</h2>
+          <p class="user-hero-sub">
+            Specialist AI agents split the work, compute math in a locked Python/Z3 sandbox, and audit every claim before answering.
+          </p>
+        </div>
+
+        <form id="user-prompt-form" class="user-search-card">
+          <div class="user-search-row">
+            <span class="user-search-icon" aria-hidden="true">
+              <svg class="ic"><use href="#ic-search"/></svg>
+            </span>
+            <textarea
+              id="user-prompt-input"
+              class="user-search-input"
+              rows="2"
+              placeholder="Ask a complex question, budget check, audit, or code analysis…"
+              aria-label="Enter your prompt"
+            ></textarea>
+            <button type="submit" id="btn-user-ask" class="btn-user-ask">
+              <span id="btn-user-ask-label">Ask</span>
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+            </button>
+          </div>
+
+          <div class="user-search-toolbar">
+            <div class="user-mode-pills" role="group" aria-label="Execution mode">
+              <button type="button" class="user-mode-pill active" data-user-mode="team">Multi-Agent Team</button>
+              <button type="button" class="user-mode-pill" data-user-mode="baseline">Single Agent</button>
+              <button type="button" class="user-mode-pill" data-user-mode="ab_pair">A/B Race</button>
+            </div>
+            <div class="user-toolbar-right">
+              <button
+                type="button"
+                id="btn-user-settings-toggle"
+                class="btn-inline-action"
+                aria-expanded="false"
+                aria-controls="user-settings-tray"
+              >
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-sliders"/></svg>
+                <span>Model &amp; Options</span>
+              </button>
+              <button type="button" id="btn-user-open-admin" class="btn-inline-action">
+                <span>Heavy Admin View</span>
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Optional Collapsible Settings Tray (keeps User UI ultra-clean) -->
+          <div id="user-settings-tray" class="user-settings-tray" hidden>
+            <div class="user-settings-grid">
+              <label class="field-group">
+                <span class="field-label">Provider</span>
+                <select id="user-provider" class="field-select">
+                  <option value="gemini">gemini</option>
+                  <option value="openai">openai</option>
+                  <option value="anthropic">anthropic</option>
+                  <option value="openrouter">openrouter</option>
+                  <option value="ollama">ollama</option>
+                  <option value="vllm">vllm</option>
+                  <option value="sglang">sglang</option>
+                </select>
+              </label>
+              <label class="field-group">
+                <span class="field-label">Model</span>
+                <input type="text" id="user-model" class="field-input" placeholder="Provider default" />
+              </label>
+              <label class="field-group">
+                <span class="field-label">Profile</span>
+                <select id="user-profile" class="field-select">
+                  <option value="low_mem">low_mem</option>
+                  <option value="slm">slm</option>
+                  <option value="standard">standard</option>
+                </select>
+              </label>
+              <label class="field-group">
+                <span class="field-label">Workspace Path (Optional)</span>
+                <input type="text" id="user-workspace" class="field-input" placeholder="Optional project folder" />
+              </label>
+            </div>
+            <div class="user-settings-checks">
+              <label class="checkbox-item">
+                <input type="checkbox" id="user-apply-patches" checked />
+                <span>Apply verified file patches</span>
+              </label>
+              <label class="checkbox-item">
+                <input type="checkbox" id="user-web-search" />
+                <span>Enable opt-in web search (offline by default)</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="user-launch-error" class="alert-band alert-error user-inline-alert" role="alert" hidden></div>
+        </form>
+
+        <!-- Quick Recent Runs / Try-an-Example Bar -->
+        <div id="user-recent-wrap" class="user-recent-wrap" hidden>
+          <span class="user-recent-label">Recent Runs:</span>
+          <div id="user-recent-list" class="user-recent-list"></div>
+        </div>
+      </div>
+
+      <!-- Active Run Behind-the-Scenes Roadmap + Verified Answer -->
+      <div id="user-result-area" class="user-result-area" hidden>
+        <!-- Active Prompt & Live Progress Strip -->
+        <section class="user-status-card" aria-label="Active run progress">
+          <div class="user-status-top">
+            <div class="user-status-prompt-wrap">
+              <span id="user-run-gate" class="user-gate-pill">--</span>
+              <div class="user-status-text">
+                <p id="user-active-prompt" class="user-active-prompt"></p>
+                <p id="user-active-meta" class="user-active-meta"></p>
+              </div>
+            </div>
+            <div class="user-status-actions">
+              <span id="user-live-badge" class="badge">IDLE</span>
+              <button type="button" id="btn-user-cancel" class="btn-inline-action btn-inline-danger" hidden>
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-stop"/></svg>
+                <span>Stop</span>
+              </button>
+              <button type="button" id="btn-user-inspect-admin" class="btn-inline-action">
+                <span>Inspect in Admin</span>
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="user-progress-track" aria-hidden="true">
+            <div id="user-progress-fill" class="user-progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="user-error-banner" class="alert-band alert-error" role="alert" hidden></div>
+        </section>
+
+        <!-- Visual Behind-the-Scenes Roadmap -->
+        <section class="user-roadmap-card" aria-label="Behind the scenes execution roadmap">
+          <div class="user-card-head">
+            <div>
+              <h3 class="user-section-title">Behind-the-Scenes Roadmap</h3>
+              <p id="user-roadmap-subtitle" class="user-section-sub">
+                Live trace of how the AI team plans, calculates, checks, and synthesizes your answer
+              </p>
+            </div>
+            <button type="button" id="btn-user-toggle-roadmap" class="btn-inline-action" aria-expanded="true">
+              <span id="user-roadmap-toggle-label">Collapse Roadmap</span>
+            </button>
+          </div>
+          <ol id="user-roadmap-steps" class="roadmap-timeline"></ol>
+        </section>
+
+        <!-- Clean Verified Final Answer Card -->
+        <article id="user-answer-card" class="user-answer-card">
+          <div class="user-card-head">
+            <div class="user-answer-head-left">
+              <h3 class="user-section-title">Verified Answer</h3>
+              <div id="user-trust-badges" class="user-trust-badges"></div>
+            </div>
+            <div class="user-answer-actions">
+              <button type="button" id="btn-user-copy-answer" class="btn-inline-action">
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
+                <span>Copy Answer</span>
+              </button>
+              <button type="button" id="btn-user-ab-jump" class="btn-inline-action" hidden>
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-shuffle"/></svg>
+                <span>Compare Blind A/B</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="user-deliverables" class="deliverables-strip" hidden></div>
+          <div id="user-answer-markdown" class="prose-reading user-answer-prose"></div>
+          <div id="user-proof-drawer" class="user-proof-drawer" hidden></div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ====================================================================== -->
+  <!-- ADMIN PANEL: Full Heavy Forensic Observatory Workbench                 -->
+  <!-- ====================================================================== -->
   <!-- Sub-Navigation Corridor Bar -->
-  <nav class="sub-nav" aria-label="Observatory bays">
+  <nav id="admin-sub-nav" class="sub-nav" aria-label="Observatory bays">
     <div class="nav-tabs" role="tablist" aria-label="Verification views">
       <button
         type="button"
