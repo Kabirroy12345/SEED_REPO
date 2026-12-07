@@ -77,6 +77,8 @@ const state = {
   userProofNodeId: null,
   userPairedBaselineId: null,
   landingTimer: null,
+  landingMesh: null,
+  userMesh: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -557,7 +559,7 @@ function applyTheme(themeName) {
     renderDagView();
   }
   if (state.detail && state.panelMode === "user") {
-    renderUserRolloutRoad(state.detail);
+    renderUserPanel();
   }
 }
 
@@ -2641,6 +2643,7 @@ function switchPanelMode(mode, { persist = true, adminView = null } = {}) {
   });
 
   if (next === "admin") {
+    state.userMesh?.stop();
     closeAllDrawers();
     if (adminView) {
       switchView(adminView);
@@ -2659,6 +2662,7 @@ function switchPanelMode(mode, { persist = true, adminView = null } = {}) {
     renderHeaderAndStages({ animateFlap: false });
     renderUserRecentRuns();
     renderUserPanel();
+    syncUserAmbientMesh();
   }
   syncUrlState();
 }
@@ -3285,7 +3289,8 @@ function buildUserRoadStages(detail) {
     {
       pin: 1,
       short: "PLAN",
-      color: "#6366f1",
+      color: "#f59e0b",
+      badgeInk: "#09090b",
       state: p1State,
       stat: p1Stat,
       title: "Lead Architect · Plan & Lock Rules",
@@ -3302,7 +3307,8 @@ function buildUserRoadStages(detail) {
     {
       pin: 2,
       short: "SPECIALISTS",
-      color: "#06b6d4",
+      color: "#eab308",
+      badgeInk: "#09090b",
       state: p2State,
       stat: p2Stat,
       title: isBaseline ? "Single-Agent ReAct Loop" : "Parallel DAG Specialists & P2P Handoffs",
@@ -3316,7 +3322,8 @@ function buildUserRoadStages(detail) {
     {
       pin: 3,
       short: "SANDBOX",
-      color: "#8b5cf6",
+      color: "#ea580c",
+      badgeInk: "#fafafa",
       state: p3State,
       stat: p3Stat,
       title: "Locked Python / Z3 Sandbox & Hashed Proofs",
@@ -3329,7 +3336,8 @@ function buildUserRoadStages(detail) {
     {
       pin: 4,
       short: "AUDIT GATE",
-      color: "#f59e0b",
+      color: "#14b8a6",
+      badgeInk: "#09090b",
       state: p4State,
       stat: p4Stat,
       title: "Two-Stage Verification & Bounded Auto-Fix",
@@ -3347,6 +3355,7 @@ function buildUserRoadStages(detail) {
       pin: 5,
       short: "VERIFIED",
       color: "#10b981",
+      badgeInk: "#09090b",
       state: p5State,
       stat: p5Stat,
       title: "Single-Voice Verified Answer",
@@ -3364,6 +3373,47 @@ function buildUserRoadStages(detail) {
           : "",
     },
   ];
+}
+
+function renderRoadPinGlyph(pinNum, cx, cy, strokeColor) {
+  // Custom geometric vector icons inside each curved-road teardrop pin
+  if (pinNum === 1) {
+    // Blueprint / Plan grid
+    return `<g stroke="${strokeColor}" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="${cx - 7}" y="${cy - 7}" width="6" height="6" rx="1"/>
+      <rect x="${cx + 1.5}" y="${cy - 7}" width="5.5" height="6" rx="1"/>
+      <rect x="${cx - 7}" y="${cy + 1.5}" width="14" height="5.5" rx="1"/>
+    </g>`;
+  }
+  if (pinNum === 2) {
+    // Parallel specialist DAG fork
+    return `<g stroke="${strokeColor}" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="${cx - 6.5}" cy="${cy}" r="2.2" fill="${strokeColor}"/>
+      <circle cx="${cx + 5.5}" cy="${cy - 5.5}" r="2.2" fill="${strokeColor}"/>
+      <circle cx="${cx + 5.5}" cy="${cy + 5.5}" r="2.2" fill="${strokeColor}"/>
+      <path d="M ${cx - 4.3} ${cy} C ${cx} ${cy}, ${cx} ${cy - 5.5}, ${cx + 3.3} ${cy - 5.5}"/>
+      <path d="M ${cx - 4.3} ${cy} C ${cx} ${cy}, ${cx} ${cy + 5.5}, ${cx + 3.3} ${cy + 5.5}"/>
+    </g>`;
+  }
+  if (pinNum === 3) {
+    // Sandbox </> code brackets
+    return `<g stroke="${strokeColor}" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M ${cx - 4.5} ${cy - 4.5} L ${cx - 8.5} ${cy} L ${cx - 4.5} ${cy + 4.5}"/>
+      <path d="M ${cx + 4.5} ${cy - 4.5} L ${cx + 8.5} ${cy} L ${cx + 4.5} ${cy + 4.5}"/>
+      <path d="M ${cx + 1.5} ${cy - 6} L ${cx - 1.5} ${cy + 6}"/>
+    </g>`;
+  }
+  if (pinNum === 4) {
+    // Blind Audit Shield
+    return `<g stroke="${strokeColor}" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M ${cx} ${cy - 7.5} L ${cx + 6.8} ${cy - 4.5} L ${cx + 6.2} ${cy + 1.8} C ${cx + 5.7} ${cy + 5.4}, ${cx + 2.6} ${cy + 7.4}, ${cx} ${cy + 8.4} C ${cx - 2.6} ${cy + 7.4}, ${cx - 5.7} ${cy + 5.4}, ${cx - 6.2} ${cy + 1.8} L ${cx - 6.8} ${cy - 4.5} Z"/>
+      <path d="M ${cx - 2.8} ${cy + 0.3} L ${cx - 0.6} ${cy + 2.5} L ${cx + 3.4} ${cy - 2.1}"/>
+    </g>`;
+  }
+  // Pin 5: Verified Seal Check
+  return `<g stroke="${strokeColor}" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M ${cx - 5.8} ${cy + 0.4} L ${cx - 1.4} ${cy + 4.8} L ${cx + 6.4} ${cy - 4.2}"/>
+  </g>`;
 }
 
 function renderUserRolloutRoad(detail) {
@@ -3411,10 +3461,11 @@ function renderUserRolloutRoad(detail) {
   ];
 
   const isLight = state.theme === "light";
-  const roadStroke = isLight ? "#1e293b" : "#162036";
-  const roadEdge = isLight ? "#334155" : "#334155";
-  const labelInk = isLight ? "#0f172a" : "#f8fafc";
-  const subInk = isLight ? "#475569" : "#94a3b8";
+  const roadStroke = isLight ? "#18181b" : "#11131b";
+  const roadEdge = isLight ? "#3f3f46" : "#272b3a";
+  const labelInk = isLight ? "#09090b" : "#fafafa";
+  const subInk = isLight ? "#52525b" : "#a1a1aa";
+  const pinCoreBg = isLight ? "#ffffff" : "#0b0d14";
 
   const roadPath =
     "M 28 178 C 60 132, 88 112, 125 112 C 195 112, 250 196, 320 196 C 390 196, 450 112, 520 112 C 590 112, 650 196, 720 196 C 790 196, 845 112, 915 112 C 952 112, 980 132, 1012 178";
@@ -3430,8 +3481,8 @@ function renderUserRolloutRoad(detail) {
         ? "#f43f5e"
         : st.state === "pending"
           ? isLight
-            ? "#94a3b8"
-            : "#475569"
+            ? "#a1a1aa"
+            : "#3f3f46"
           : st.color;
       // Teardrop pin anchored with tip at (pt.x, pt.y - 10)
       const cx = pt.x;
@@ -3444,44 +3495,64 @@ function renderUserRolloutRoad(detail) {
           <g class="road-pin-marker">
             ${
               selected || isActive
-                ? `<circle cx="${cx}" cy="${bulbY}" r="33" fill="${pinColor}" opacity="0.24"/>`
+                ? `<circle cx="${cx}" cy="${bulbY}" r="35" fill="${pinColor}" opacity="0.20"/>`
                 : ""
             }
             <path d="M ${cx} ${tipY} C ${cx - 18} ${tipY - 14}, ${cx - 26} ${bulbY + 8}, ${cx - 26} ${bulbY} A 26 26 0 1 1 ${cx + 26} ${bulbY} C ${cx + 26} ${bulbY + 8}, ${cx + 18} ${tipY - 14}, ${cx} ${tipY} Z"
-                  fill="${pinColor}" stroke="${selected ? "#ffffff" : "rgba(255,255,255,0.45)"}" stroke-width="${selected ? "2.8" : "1.5"}"/>
-            <circle cx="${cx}" cy="${bulbY}" r="14.5" fill="#ffffff"/>
-            <text x="${cx}" y="${bulbY + 5.5}" text-anchor="middle" fill="${pinColor}" font-family="Barlow, sans-serif" font-size="16" font-weight="800">${st.pin}</text>
+                  fill="${pinColor}" stroke="${selected ? "#fafafa" : "rgba(255,255,255,0.28)"}" stroke-width="${selected ? "2.6" : "1.4"}"/>
+            <circle cx="${cx}" cy="${bulbY}" r="16" fill="${pinCoreBg}" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
+            ${renderRoadPinGlyph(st.pin, cx, bulbY, pinColor)}
+            <rect x="${cx - 29}" y="${bulbY - 26}" width="21" height="14" rx="7" fill="#09090b" stroke="${pinColor}" stroke-width="1.2"/>
+            <text x="${cx - 18.5}" y="${bulbY - 16}" text-anchor="middle" fill="#fafafa" font-family="JetBrains Mono, monospace" font-size="8.5" font-weight="800">0${st.pin}</text>
             ${
               isDone
-                ? `<circle cx="${cx + 19}" cy="${bulbY - 19}" r="8.5" fill="#10b981" stroke="#ffffff" stroke-width="1.8"/>
-                   <path d="M ${cx + 15.5} ${bulbY - 19} L ${cx + 18} ${bulbY - 16.5} L ${cx + 22.8} ${bulbY - 21.8}" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`
+                ? `<circle cx="${cx + 19}" cy="${bulbY - 19}" r="8.2" fill="#10b981" stroke="#09090b" stroke-width="1.8"/>
+                   <path d="M ${cx + 15.6} ${bulbY - 19} L ${cx + 18} ${bulbY - 16.6} L ${cx + 22.6} ${bulbY - 21.6}" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`
                 : ""
             }
           </g>
-          <text x="${cx}" y="246" text-anchor="middle" fill="${selected ? pinColor : labelInk}" font-family="Barlow, sans-serif" font-size="13.5" font-weight="800" letter-spacing="0.06em">${escapeHtml(st.short)}</text>
+          <text x="${cx}" y="246" text-anchor="middle" fill="${selected ? pinColor : labelInk}" font-family="Barlow, sans-serif" font-size="13.5" font-weight="800" letter-spacing="0.07em">${escapeHtml(st.short)}</text>
           <text x="${cx}" y="265" text-anchor="middle" fill="${subInk}" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">${escapeHtml(st.stat)}</text>
         </g>`;
     })
     .join("");
 
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  const roadOrbSvg = reducedMotion
+    ? ""
+    : `
+      <g pointer-events="none">
+        <circle r="11" fill="#f59e0b" opacity="0.28">
+          <animateMotion dur="${running ? "3.2s" : "6.2s"}" repeatCount="indefinite" keyPoints="0;1" keyTimes="0;1">
+            <mpath href="#cocRoadPath"/>
+          </animateMotion>
+        </circle>
+        <rect x="-7" y="-2.8" width="14" height="5.6" rx="2.8" fill="#fef08a" stroke="#f59e0b" stroke-width="1">
+          <animateMotion dur="${running ? "3.2s" : "6.2s"}" repeatCount="indefinite" rotate="auto">
+            <mpath href="#cocRoadPath"/>
+          </animateMotion>
+        </rect>
+      </g>`;
+
   canvas.innerHTML = `
     <svg class="road-svg" viewBox="0 0 1040 280" role="img" aria-label="Curved 5-step rollout road">
       <defs>
-        <linearGradient id="roadNeon" x1="0%" y1="0%" x2="100%" y2="0%">
-          <stop offset="0%" stop-color="#6366f1"/>
-          <stop offset="30%" stop-color="#06b6d4"/>
-          <stop offset="55%" stop-color="#8b5cf6"/>
-          <stop offset="78%" stop-color="#f59e0b"/>
+        <linearGradient id="roadGoldVeridian" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#f59e0b"/>
+          <stop offset="28%" stop-color="#eab308"/>
+          <stop offset="52%" stop-color="#ea580c"/>
+          <stop offset="76%" stop-color="#14b8a6"/>
           <stop offset="100%" stop-color="#10b981"/>
         </linearGradient>
       </defs>
-      <!-- Outer neon road halo -->
-      <path pointer-events="none" d="${roadPath}" fill="none" stroke="url(#roadNeon)" stroke-width="34" stroke-linecap="round" opacity="${isLight ? "0.24" : "0.34"}"/>
-      <!-- Asphalt highway body -->
+      <!-- Subtle warm molten-gold to emerald highway under-glow -->
+      <path pointer-events="none" d="${roadPath}" fill="none" stroke="url(#roadGoldVeridian)" stroke-width="34" stroke-linecap="round" opacity="${isLight ? "0.18" : "0.26"}"/>
+      <!-- Precision dark-titanium highway body -->
       <path pointer-events="none" d="${roadPath}" fill="none" stroke="${roadEdge}" stroke-width="30" stroke-linecap="round"/>
       <path pointer-events="none" d="${roadPath}" fill="none" stroke="${roadStroke}" stroke-width="25" stroke-linecap="round"/>
-      <!-- Dashed center lane markings -->
-      <path pointer-events="none" d="${roadPath}" fill="none" stroke="rgba(248, 250, 252, 0.85)" stroke-width="2.4" stroke-dasharray="14 11" stroke-linecap="round" class="${running ? "road-dash-live" : ""}"/>
+      <!-- Dashed center lane markings + motion reference path -->
+      <path id="cocRoadPath" pointer-events="none" d="${roadPath}" fill="none" stroke="rgba(250, 250, 250, 0.72)" stroke-width="2.1" stroke-dasharray="14 11" stroke-linecap="round" class="road-dash-live"/>
+      ${roadOrbSvg}
       ${pinsSvg}
     </svg>
   `;
@@ -3491,7 +3562,7 @@ function renderUserRolloutRoad(detail) {
   deck.innerHTML = `
     <div class="road-deck-header">
       <div class="road-deck-title-wrap">
-        <span class="road-deck-step-badge" style="background:${cur.color};">STEP 0${cur.pin} · ${escapeHtml(cur.short)}</span>
+        <span class="road-deck-step-badge" style="background:${cur.color};color:${cur.badgeInk || "#09090b"};">STEP 0${cur.pin} · ${escapeHtml(cur.short)}</span>
         <h4 class="road-deck-title">${escapeHtml(cur.title)}</h4>
         <span class="${cur.state === "done" ? "badge badge-verified" : cur.state === "active" ? "badge badge-live" : cur.state === "warn" ? "badge badge-warn" : cur.state === "fault" ? "badge badge-fault" : "badge"}">${escapeHtml(cur.stat)}</span>
       </div>
@@ -3505,12 +3576,240 @@ function renderUserRolloutRoad(detail) {
   `;
 }
 
+/* ---------- Interactive 60fps Constellation / Agent Mesh Engine ---------- */
+function createConstellationMesh(canvasId, { count = 56, linkDist = 148, speed = 0.34, interactive = true } = {}) {
+  const canvas = $(canvasId);
+  if (!canvas) return { start() {}, stop() {} };
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return { start() {}, stop() {} };
+
+  let rafId = null;
+  let running = false;
+  let w = 0;
+  let h = 0;
+  const pointer = { x: -9999, y: -9999, active: false };
+  const nodes = [];
+  const pulses = [];
+
+  const palette = [
+    [245, 158, 11], // Molten amber-gold
+    [253, 230, 138], // Warm pale gold
+    [16, 185, 129], // Veridian emerald
+    [228, 228, 231], // Platinum bone
+  ];
+
+  const seedNodes = () => {
+    nodes.length = 0;
+    for (let i = 0; i < count; i += 1) {
+      const col = palette[i % palette.length];
+      nodes.push({
+        x: Math.random() * (w || 1280),
+        y: Math.random() * (h || 800),
+        vx: (Math.random() - 0.5) * speed * 2,
+        vy: (Math.random() - 0.5) * speed * 2,
+        r: 1.2 + Math.random() * 1.9,
+        col,
+      });
+    }
+    pulses.length = 0;
+    for (let i = 0; i < Math.min(8, Math.floor(count / 7)); i += 1) {
+      pulses.push({
+        a: i % nodes.length,
+        b: (i + 3) % nodes.length,
+        t: Math.random(),
+        dt: 0.008 + Math.random() * 0.008,
+        col: i % 2 === 0 ? [251, 191, 36] : [52, 211, 153],
+      });
+    }
+  };
+
+  const resize = () => {
+    const rect = canvas.getBoundingClientRect();
+    w = Math.max(320, rect.width || window.innerWidth);
+    h = Math.max(240, rect.height || window.innerHeight);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (nodes.length === 0) seedNodes();
+  };
+
+  const onMove = (e) => {
+    if (!interactive) return;
+    const rect = canvas.getBoundingClientRect();
+    pointer.x = e.clientX - rect.left;
+    pointer.y = e.clientY - rect.top;
+    pointer.active = true;
+  };
+  const onLeave = () => {
+    pointer.active = false;
+    pointer.x = -9999;
+    pointer.y = -9999;
+  };
+
+  const drawFrame = () => {
+    const isLight = state.theme === "light" && canvasId !== "landing-canvas";
+    ctx.clearRect(0, 0, w, h);
+
+    // Advance particles
+    for (const n of nodes) {
+      n.x += n.vx;
+      n.y += n.vy;
+      if (n.x < -20) n.x = w + 20;
+      else if (n.x > w + 20) n.x = -20;
+      if (n.y < -20) n.y = h + 20;
+      else if (n.y > h + 20) n.y = -20;
+
+      if (pointer.active) {
+        const dx = pointer.x - n.x;
+        const dy = pointer.y - n.y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < 24000 && d2 > 400) {
+          n.x += dx * 0.0032;
+          n.y += dy * 0.0032;
+        }
+      }
+    }
+
+    // Draw connecting filaments
+    const maxD2 = linkDist * linkDist;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const a = nodes[i];
+      for (let j = i + 1; j < nodes.length; j += 1) {
+        const b = nodes[j];
+        const dx = a.x - b.x;
+        const dy = a.y - b.y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < maxD2) {
+          const alpha = (1 - Math.sqrt(d2) / linkDist) * (isLight ? 0.16 : 0.24);
+          ctx.strokeStyle = isLight
+            ? `rgba(180, 83, 9, ${alpha.toFixed(3)})`
+            : `rgba(251, 191, 36, ${alpha.toFixed(3)})`;
+          ctx.lineWidth = 0.85;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+      if (pointer.active) {
+        const pdx = a.x - pointer.x;
+        const pdy = a.y - pointer.y;
+        const pd2 = pdx * pdx + pdy * pdy;
+        if (pd2 < 32400) {
+          const alpha = (1 - Math.sqrt(pd2) / 180) * (isLight ? 0.28 : 0.44);
+          ctx.strokeStyle = `rgba(245, 158, 11, ${alpha.toFixed(3)})`;
+          ctx.lineWidth = 1.05;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(pointer.x, pointer.y);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Draw live verification signal pulses travelling between nodes
+    for (const p of pulses) {
+      p.t += p.dt;
+      if (p.t >= 1) {
+        p.t = 0;
+        p.a = p.b;
+        let best = (p.a + 1) % nodes.length;
+        let bestD = Infinity;
+        const src = nodes[p.a];
+        for (let k = 0; k < nodes.length; k += 1) {
+          if (k === p.a) continue;
+          const d = Math.hypot(nodes[k].x - src.x, nodes[k].y - src.y);
+          if (d < linkDist * 1.35 && d < bestD && Math.random() > 0.35) {
+            best = k;
+            bestD = d;
+          }
+        }
+        p.b = best;
+      }
+      const na = nodes[p.a];
+      const nb = nodes[p.b];
+      if (!na || !nb) continue;
+      const px = na.x + (nb.x - na.x) * p.t;
+      const py = na.y + (nb.y - na.y) * p.t;
+      ctx.fillStyle = `rgba(${p.col[0]}, ${p.col[1]}, ${p.col[2]}, ${isLight ? 0.58 : 0.92})`;
+      ctx.beginPath();
+      ctx.arc(px, py, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Draw nodes
+    for (const n of nodes) {
+      const col = isLight && n.col[0] > 210 && n.col[1] > 210 ? [63, 63, 70] : n.col;
+      ctx.fillStyle = `rgba(${col[0]}, ${col[1]}, ${col[2]}, ${isLight ? 0.42 : 0.72})`;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+
+  const loop = () => {
+    if (!running) return;
+    drawFrame();
+    rafId = window.requestAnimationFrame(loop);
+  };
+
+  return {
+    start() {
+      if (running) return;
+      running = true;
+      resize();
+      window.addEventListener("resize", resize);
+      if (interactive) {
+        window.addEventListener("pointermove", onMove, { passive: true });
+        window.addEventListener("pointerleave", onLeave);
+      }
+      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+      if (reduced) {
+        drawFrame();
+      } else {
+        loop();
+      }
+    },
+    stop() {
+      if (!running) return;
+      running = false;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      window.removeEventListener("resize", resize);
+      if (interactive) {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerleave", onLeave);
+      }
+    },
+  };
+}
+
+function syncUserAmbientMesh() {
+  const introVisible = !$("landing-intro")?.hasAttribute("hidden");
+  if (state.panelMode === "user" && !introVisible) {
+    if (!state.userMesh) {
+      state.userMesh = createConstellationMesh("user-mesh-canvas", {
+        count: 34,
+        linkDist: 145,
+        speed: 0.22,
+        interactive: true,
+      });
+    }
+    state.userMesh.start();
+  } else {
+    state.userMesh?.stop();
+  }
+}
+
 /* ---------- 8-Second Cinematic Landing Page Controller ---------- */
 const LANDING_BOOT_MESSAGES = [
-  "Booting Lead Architect & Adaptive Decomposability Gate…",
+  "Initializing Lead Architect & Adaptive Decomposability Gate…",
   "Arming isolated Python, SymPy & Z3 verification sandbox…",
   "Connecting Pure-Code Stage 3A & 3 Context-Blind Auditors…",
-  "Workspace ready — launching Verified Multi-Agent Console!",
+  "Workspace ready — entering Verified Multi-Agent Console",
 ];
 
 function dismissLandingIntro({ goAdmin = false } = {}) {
@@ -3519,6 +3818,7 @@ function dismissLandingIntro({ goAdmin = false } = {}) {
     clearInterval(state.landingTimer);
     state.landingTimer = null;
   }
+  state.landingMesh?.stop();
   try {
     window.sessionStorage.setItem("coc_intro_seen", "1");
   } catch {
@@ -3529,7 +3829,10 @@ function dismissLandingIntro({ goAdmin = false } = {}) {
     setTimeout(() => {
       el.setAttribute("hidden", "");
       el.classList.remove("is-leaving");
+      syncUserAmbientMesh();
     }, 480);
+  } else {
+    syncUserAmbientMesh();
   }
   if (goAdmin) {
     switchPanelMode("admin");
@@ -3549,6 +3852,7 @@ function startLandingIntro({ force = false } = {}) {
   }
   if (!force && (skipParam || alreadySeen || state.panelMode === "admin")) {
     el.setAttribute("hidden", "");
+    syncUserAmbientMesh();
     return;
   }
 
@@ -3556,15 +3860,38 @@ function startLandingIntro({ force = false } = {}) {
     clearInterval(state.landingTimer);
     state.landingTimer = null;
   }
+  state.userMesh?.stop();
+
+  // Re-trigger vector draw & split-text entrance cleanly when replayed
+  if (force) {
+    el.querySelectorAll(".logo-draw-hex, .logo-draw-arc, .logo-crest, .logo-check, .logo-node, .split-word, .landing-tagline, .landing-beam-strip, .landing-tickers, .landing-actions").forEach((node) => {
+      node.style.animation = "none";
+      void node.offsetWidth;
+      node.style.animation = "";
+    });
+  }
 
   el.classList.remove("is-leaving");
   el.removeAttribute("hidden");
+
+  if (!state.landingMesh) {
+    state.landingMesh = createConstellationMesh("landing-canvas", {
+      count: 66,
+      linkDist: 158,
+      speed: 0.36,
+      interactive: true,
+    });
+  }
+  state.landingMesh.start();
 
   const durationMs = 8000;
   const startedAt = Date.now();
   const bar = $("landing-progress-bar");
   const msgEl = $("landing-stage-msg");
   const cdEl = $("landing-countdown");
+  const tkGround = $("tk-ground");
+  const tkTraps = $("tk-traps");
+  const beamNodes = [...el.querySelectorAll(".beam-node")];
 
   const tick = () => {
     const elapsed = Date.now() - startedAt;
@@ -3576,14 +3903,30 @@ function startLandingIntro({ force = false } = {}) {
     );
     if (bar) bar.style.width = `${pct.toFixed(1)}%`;
     if (msgEl) msgEl.textContent = LANDING_BOOT_MESSAGES[msgIdx];
-    if (cdEl) cdEl.textContent = remSec > 0 ? `Entering in ${remSec}s` : "Entering now…";
+    if (cdEl) cdEl.textContent = remSec > 0 ? `${String(remSec).padStart(2, "0")}s` : "READY";
+
+    // Smooth ease-out number tickers (0 -> 100%, 0/4 -> 4/4 over first 2.2s)
+    const tNorm = Math.min(1, elapsed / 2200);
+    const eased = 1 - (1 - tNorm) ** 3;
+    if (tkGround) tkGround.textContent = `${Math.round(eased * 100)}%`;
+    if (tkTraps) tkTraps.textContent = `${Math.round(eased * 4)}/4`;
+
+    // Synced Magic-UI Animated Beam Node pulse across the 5 pipeline stops
+    if (beamNodes.length === 5) {
+      const cyclePos = ((elapsed % 2800) / 2800) * 5;
+      const litIdx = Math.min(4, Math.floor(cyclePos));
+      beamNodes.forEach((bn, idx) => {
+        bn.classList.toggle("is-lit", idx === litIdx);
+      });
+    }
+
     if (elapsed >= durationMs) {
       dismissLandingIntro();
     }
   };
 
   tick();
-  state.landingTimer = setInterval(tick, 100);
+  state.landingTimer = setInterval(tick, 75);
 }
 
 function renderUserProofDrawer() {
@@ -3735,7 +4078,7 @@ function renderUserPanel() {
     }
   }
 
-  // 4-Tile Bento Verification Stats Strip
+  // Unified Sculptural Telemetry Dock with Animated SVG Radial Trust Ring Gauge
   const bentoEl = $("user-bento-stats");
   if (bentoEl) {
     const tasks = snap.tasks || [];
@@ -3747,43 +4090,65 @@ function renderUserPanel() {
     const appliedN = (snap.patches || []).filter((p) => p.applied).length;
     const isBaseline = String(status.run_type || "team").toLowerCase() === "baseline";
 
+    let scorePct = running ? pct : failed ? 0 : 100;
     let trustVal = running ? `${pct}%` : runState;
     let trustSub = running ? status.phase || "Running live…" : "Audit pending";
-    let trustTone = running ? "tone-cyan" : failed ? "tone-rose" : "tone-indigo";
+    let ringColor = running ? "#f59e0b" : failed ? "#f43f5e" : "#10b981";
     if (audit) {
       const totalF = Math.max(0, Number(audit.extracted_figures_count || 0));
       const unbF = Math.max(0, Number(audit.unbacked_figures_count || 0));
-      const score = totalF > 0 ? Math.max(0, Math.round(((totalF - unbF) / totalF) * 100)) : 100;
-      trustVal = `${score}%`;
+      scorePct = totalF > 0 ? Math.max(0, Math.round(((totalF - unbF) / totalF) * 100)) : 100;
+      trustVal = `${scorePct}%`;
       trustSub = unbF === 0 ? `0 of ${totalF} unbacked` : `${unbF} of ${totalF} unbacked`;
-      trustTone = unbF === 0 ? "tone-emerald" : "tone-rose";
+      ringColor = unbF === 0 ? "#10b981" : "#f43f5e";
     }
 
+    const ringR = 21;
+    const ringC = 2 * Math.PI * ringR;
+    const ringOffset = ringC * (1 - Math.max(0, Math.min(100, scorePct)) / 100);
+
+    const isLight = state.theme === "light";
+    const auditAccent = rejN > 0 ? (isLight ? "#b45309" : "#fbbf24") : isLight ? "#047857" : "#34d399";
     const tile1Val = isBaseline ? `${status.llm_calls ?? 0} Turns` : `${verifiedN} / ${tasks.length || 1}`;
     const tile1Sub = isBaseline
       ? "Single-Agent ReAct"
       : `${wavesN || 1} parallel wave${(wavesN || 1) === 1 ? "" : "s"}`;
 
     bentoEl.innerHTML = `
-      <div class="bento-tile spotlight-card tone-indigo">
-        <span class="bento-label">${isBaseline ? "Agent Turns" : "Specialist Tasks"}</span>
-        <strong class="bento-val">${escapeHtml(tile1Val)}</strong>
-        <span class="bento-sub">${escapeHtml(tile1Sub)}</span>
+      <div class="dock-ring-cell">
+        <svg class="trust-ring-svg" viewBox="0 0 54 54" aria-hidden="true">
+          <circle class="trust-ring-bg" cx="27" cy="27" r="${ringR}"/>
+          <circle
+            class="trust-ring-fg"
+            cx="27"
+            cy="27"
+            r="${ringR}"
+            stroke="${ringColor}"
+            stroke-dasharray="${ringC.toFixed(1)}"
+            stroke-dashoffset="${ringOffset.toFixed(1)}"
+          />
+          <text x="27" y="30.5" text-anchor="middle" fill="${isLight ? "#09090b" : "#fafafa"}" font-family="JetBrains Mono, monospace" font-size="9.5" font-weight="800">${escapeHtml(trustVal)}</text>
+        </svg>
+        <div>
+          <span class="dock-label">Grounding</span>
+          <strong class="dock-val" style="display:block;font-size:17px;">${escapeHtml(trustVal)}</strong>
+          <span class="dock-sub">${escapeHtml(trustSub)}</span>
+        </div>
       </div>
-      <div class="bento-tile spotlight-card tone-cyan">
-        <span class="bento-label">Verified Proofs</span>
-        <strong class="bento-val">${formatNumber(evN + figN)}</strong>
-        <span class="bento-sub">${evN} tool runs · ${figN} figures</span>
+      <div class="dock-metric-cell">
+        <span class="dock-label">${isBaseline ? "Agent Turns" : "Specialist Tasks"}</span>
+        <strong class="dock-val">${escapeHtml(tile1Val)}</strong>
+        <span class="dock-sub">${escapeHtml(tile1Sub)}</span>
       </div>
-      <div class="bento-tile spotlight-card ${rejN > 0 ? "tone-amber" : "tone-emerald"}">
-        <span class="bento-label">Audit Gate</span>
-        <strong class="bento-val">${rejN > 0 ? `${rejN} Caught` : "Clean Pass"}</strong>
-        <span class="bento-sub">${appliedN > 0 ? `${appliedN} file patched safely` : "Zero leaked defects"}</span>
+      <div class="dock-metric-cell">
+        <span class="dock-label">Verified Proofs</span>
+        <strong class="dock-val">${formatNumber(evN + figN)}</strong>
+        <span class="dock-sub">${evN} tool runs · ${figN} figures</span>
       </div>
-      <div class="bento-tile spotlight-card ${trustTone}">
-        <span class="bento-label">Grounding Score</span>
-        <strong class="bento-val">${escapeHtml(trustVal)}</strong>
-        <span class="bento-sub">${escapeHtml(trustSub)}</span>
+      <div class="dock-metric-cell">
+        <span class="dock-label">Audit Gate</span>
+        <strong class="dock-val" style="color:${auditAccent};">${rejN > 0 ? `${rejN} Caught` : "Clean Pass"}</strong>
+        <span class="dock-sub">${appliedN > 0 ? `${appliedN} file patched safely` : "Zero leaked defects"}</span>
       </div>
     `;
   }
@@ -3978,6 +4343,22 @@ function wireEvents() {
     card.style.setProperty("--mx", `${e.clientX - rect.left}px`);
     card.style.setProperty("--my", `${e.clientY - rect.top}px`);
   });
+
+  // React-Bits / Linear style subtle Magnetic Button physics
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  if (!reducedMotion) {
+    document.querySelectorAll(".magnetic-btn").forEach((btn) => {
+      btn.addEventListener("pointermove", (e) => {
+        const rect = btn.getBoundingClientRect();
+        const dx = ((e.clientX - rect.left) / rect.width - 0.5) * 12;
+        const dy = ((e.clientY - rect.top) / rect.height - 0.5) * 8;
+        btn.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+      });
+      btn.addEventListener("pointerleave", () => {
+        btn.style.transform = "";
+      });
+    });
+  }
 
   // 1-click starter prompt chips
   document.querySelectorAll("[data-sample-prompt]").forEach((chip) => {
@@ -4439,9 +4820,16 @@ function wireEvents() {
     }
   });
 
-  // Keyboard support for SVG DAG nodes (Enter / Space)
+  // Keyboard support for SVG DAG nodes & Curved-Road pins (Enter / Space)
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" && e.key !== " ") return;
+    const roadPin = e.target.closest?.(".road-pin-group[data-road-pin]");
+    if (roadPin && state.detail) {
+      e.preventDefault();
+      state.userRoadPin = Number(roadPin.dataset.roadPin) || 1;
+      renderUserRolloutRoad(state.detail);
+      return;
+    }
     const node = e.target.closest?.(".dag-node-group[data-inspect-id]");
     if (node) {
       e.preventDefault();

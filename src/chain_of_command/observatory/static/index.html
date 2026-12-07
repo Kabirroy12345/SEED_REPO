@@ -15,70 +15,139 @@
     <div class="aurora-grid"></div>
   </div>
 
-  <!-- 8-Second Cinematic Landing Page Overlay (Auto-enters User Workspace, skippable anytime) -->
+  <!-- 8-Second Full-Bleed Cinematic Landing Page (Interactive Constellation Canvas + Vector Logo Draw + Animated Beam) -->
   <section id="landing-intro" class="landing-intro" aria-label="Chain of Command welcome experience" hidden>
-    <div class="landing-card">
-      <div class="landing-emblem" aria-hidden="true">
-        <div class="landing-ring landing-ring-outer"></div>
-        <div class="landing-ring landing-ring-inner"></div>
-        <div class="landing-core">
-          <svg class="ic ic-lg"><use href="#ic-arrow-right"/></svg>
+    <canvas id="landing-canvas" class="landing-canvas" aria-hidden="true"></canvas>
+    <div class="landing-vignette" aria-hidden="true"></div>
+
+    <div class="landing-stage">
+      <!-- Top Minimal Bar inside Landing -->
+      <div class="landing-top-bar">
+        <div class="landing-brand-inline">
+          <svg class="coc-mark coc-mark-sm" viewBox="0 0 40 40" aria-hidden="true">
+            <polygon points="20,3 35,11.5 35,28.5 20,37 5,28.5 5,11.5" fill="none" stroke="currentColor" stroke-width="2.2"/>
+            <path d="M25.5 14.5A8 8 0 1 0 25.5 25.5" fill="none" stroke="#f59e0b" stroke-width="2.8" stroke-linecap="round"/>
+            <polygon points="20,14 26,20 20,26 14,20" fill="#10b981"/>
+          </svg>
+          <span>CHAIN OF COMMAND</span>
+        </div>
+        <span class="landing-meta-pill">SEED HACKATHON 2026 · BRIEF 02</span>
+      </div>
+
+      <!-- Center Hero: Animated SVG Draw Logo + Split-Text Reveal -->
+      <div class="landing-center">
+        <div class="landing-emblem" aria-hidden="true">
+          <svg class="landing-logo-svg" viewBox="0 0 120 120">
+            <defs>
+              <linearGradient id="cocGold" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#fde68a"/>
+                <stop offset="50%" stop-color="#f59e0b"/>
+                <stop offset="100%" stop-color="#10b981"/>
+              </linearGradient>
+            </defs>
+            <!-- Outer rotating precision bezel -->
+            <polygon class="logo-draw-hex" points="60,8 105,34 105,86 60,112 15,86 15,34" fill="none" stroke="url(#cocGold)" stroke-width="2.2"/>
+            <!-- Inner command link arcs -->
+            <path class="logo-draw-arc" d="M77,42 A24,24 0 1,0 77,78" fill="none" stroke="#fafafa" stroke-width="4.5" stroke-linecap="round"/>
+            <!-- Interlocking orbital nodes -->
+            <circle class="logo-node ln-1" cx="60" cy="8" r="4" fill="#fbbf24"/>
+            <circle class="logo-node ln-2" cx="105" cy="86" r="4" fill="#34d399"/>
+            <circle class="logo-node ln-3" cx="15" cy="86" r="4" fill="#fbbf24"/>
+            <!-- Center Proof Crest Diamond -->
+            <polygon class="logo-crest" points="60,41 79,60 60,79 41,60" fill="url(#cocGold)"/>
+            <path class="logo-check" d="M52,60 L57.5,65.5 L69,54" fill="none" stroke="#07080c" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+
+        <h1 class="landing-title" aria-label="Verify every claim. Trust zero guesses.">
+          <span class="split-word sw-1">Verify</span>
+          <span class="split-word sw-2">every</span>
+          <span class="split-word sw-3">claim.</span>
+          <br />
+          <span class="split-word sw-4 sw-accent">Trust</span>
+          <span class="split-word sw-5 sw-accent">zero</span>
+          <span class="split-word sw-6 sw-accent">guesses.</span>
+        </h1>
+
+        <p class="landing-tagline">
+          Autonomous specialist agents coordinate over a shared proof graph, run real Python &amp; Z3 math, and pass blind audits before a single word reaches you.
+        </p>
+
+        <!-- Live Animated Beam Pipeline (Magic UI style live packet flow) -->
+        <div class="landing-beam-strip" aria-label="Live verification pipeline preview">
+          <div class="beam-track-line" aria-hidden="true">
+            <div class="beam-packet"></div>
+          </div>
+          <div class="beam-node bn-1">
+            <span class="bn-dot"></span>
+            <strong>Prompt</strong>
+            <span>Lock @P# facts</span>
+          </div>
+          <div class="beam-node bn-2">
+            <span class="bn-dot"></span>
+            <strong>DAG Waves</strong>
+            <span>Parallel agents</span>
+          </div>
+          <div class="beam-node bn-3">
+            <span class="bn-dot"></span>
+            <strong>Sandbox</strong>
+            <span>Python &amp; Z3</span>
+          </div>
+          <div class="beam-node bn-4">
+            <span class="bn-dot"></span>
+            <strong>Blind Audit</strong>
+            <span>Stage 3A + 3B</span>
+          </div>
+          <div class="beam-node bn-5">
+            <span class="bn-dot bn-dot-em"></span>
+            <strong>Verified</strong>
+            <span>0 Unbacked</span>
+          </div>
+        </div>
+
+        <!-- Animated Number Ticker Metrics -->
+        <div class="landing-tickers" aria-label="System guarantees">
+          <div class="ticker-item">
+            <strong id="tk-ground" class="ticker-num">0%</strong>
+            <span>Grounded Answers</span>
+          </div>
+          <span class="ticker-sep" aria-hidden="true"></span>
+          <div class="ticker-item">
+            <strong id="tk-traps" class="ticker-num">0/4</strong>
+            <span>Fault Traps Caught</span>
+          </div>
+          <span class="ticker-sep" aria-hidden="true"></span>
+          <div class="ticker-item">
+            <strong id="tk-unbacked" class="ticker-num">0</strong>
+            <span>Unbacked Leaks</span>
+          </div>
+          <span class="ticker-sep" aria-hidden="true"></span>
+          <div class="ticker-item">
+            <strong class="ticker-num">100%</strong>
+            <span>Offline-First</span>
+          </div>
+        </div>
+
+        <div class="landing-actions">
+          <button type="button" id="btn-landing-enter" class="btn-editorial-cta magnetic-btn">
+            <span>Enter Workspace</span>
+            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+          </button>
+          <button type="button" id="btn-landing-admin" class="btn-editorial-ghost">
+            <span>Open Admin Console</span>
+          </button>
         </div>
       </div>
 
-      <span class="landing-kicker">
-        <span class="eyebrow-dot" aria-hidden="true"></span>
-        SEED HACKATHON 2026 · BRIEF 02 · OFFLINE-FIRST MULTI-AGENT RUNTIME
-      </span>
-
-      <h1 class="landing-title">
-        Chain of <span class="gradient-text">Command</span>
-      </h1>
-      <p class="landing-tagline">
-        Don&apos;t trust a single guessing AI. Watch specialist agents plan, prove math in Python &amp; Z3, catch hallucinations blindly, and deliver one verified answer.
-      </p>
-
-      <div class="landing-pillars" aria-label="Core capabilities">
-        <div class="landing-pillar lp-1">
-          <span class="lp-num">01</span>
-          <strong>Adaptive DAG</strong>
-          <span>Parallel waves + barriers</span>
-        </div>
-        <div class="landing-pillar lp-2">
-          <span class="lp-num">02</span>
-          <strong>Locked Sandbox</strong>
-          <span>Real Python, SymPy &amp; Z3</span>
-        </div>
-        <div class="landing-pillar lp-3">
-          <span class="lp-num">03</span>
-          <strong>2-Stage Audit</strong>
-          <span>Pure code + 3 blind judges</span>
-        </div>
-        <div class="landing-pillar lp-4">
-          <span class="lp-num">04</span>
-          <strong>0 Hallucinations</strong>
-          <span>Click any number = proof</span>
-        </div>
-      </div>
-
-      <div class="landing-progress-wrap">
+      <!-- Bottom Razor-Thin 8-Second Cinematic Timeline -->
+      <div class="landing-bottom-bar">
         <div class="landing-progress-meta">
           <span id="landing-stage-msg">Initializing SCADG proof graph &amp; verification engines…</span>
-          <span id="landing-countdown" class="mono-meta">Entering in 8s</span>
+          <span id="landing-countdown" class="mono-meta">08s</span>
         </div>
         <div class="landing-progress-track">
           <div id="landing-progress-bar" class="landing-progress-bar"></div>
         </div>
-      </div>
-
-      <div class="landing-actions">
-        <button type="button" id="btn-landing-enter" class="btn-user-ask landing-cta">
-          <span>Enter Workspace Now</span>
-          <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
-        </button>
-        <button type="button" id="btn-landing-admin" class="btn-inline-action btn-admin-glow landing-sec-btn">
-          <span>Jump to Admin Console</span>
-        </button>
       </div>
     </div>
   </section>
@@ -172,8 +241,12 @@
       >
         <svg class="ic" aria-hidden="true"><use href="#ic-menu"/></svg>
       </button>
-      <div class="picto-tile" aria-hidden="true">
-        <svg class="ic ic-lg"><use href="#ic-arrow-right"/></svg>
+      <div class="picto-tile brand-crest-tile" aria-hidden="true">
+        <svg class="coc-mark" viewBox="0 0 40 40">
+          <polygon points="20,2.5 35.5,11.2 35.5,28.8 20,37.5 4.5,28.8 4.5,11.2" fill="none" stroke="currentColor" stroke-width="2.1" opacity="0.88"/>
+          <path d="M25.5 14A8.2 8.2 0 1 0 25.5 26" fill="none" stroke="#fbbf24" stroke-width="2.8" stroke-linecap="round"/>
+          <polygon points="20,14 26,20 20,26 14,20" fill="#34d399"/>
+        </svg>
       </div>
       <div id="header-gate-code" class="gate-code" aria-label="Active run code">--</div>
       <div class="sign-identity">
@@ -246,22 +319,23 @@
   </header>
 
   <!-- ====================================================================== -->
-  <!-- USER PANEL: Clean Prompt Bar + Live Behind-the-Scenes Roadmap          -->
+  <!-- USER PANEL: Editorial Command Canvas + Live Curved Rollout Road        -->
   <!-- ====================================================================== -->
   <section id="user-panel" class="user-panel" aria-label="User prompt and live roadmap">
+    <canvas id="user-mesh-canvas" class="user-mesh-canvas" aria-hidden="true"></canvas>
     <div class="user-shell">
-      <!-- Hero Prompt Search Bar -->
+      <!-- Hero Prompt Command Canvas -->
       <div class="user-hero">
         <div class="user-hero-head">
-          <span class="user-eyebrow">
+          <div class="user-kicker-pill">
             <span class="eyebrow-dot" aria-hidden="true"></span>
-            MULTI-AGENT VERIFICATION ENGINE · SCADG + Z3 + BLIND AUDIT
-          </span>
+            <span>OFFLINE-FIRST · ZERO TOPIC HARDCODING · REAL PYTHON &amp; Z3 PROOFS</span>
+          </div>
           <h2 class="user-hero-title">
-            Ask anything. <span class="gradient-text">Watch every step verified live.</span>
+            Command a team that <span class="editorial-accent">proves every word.</span>
           </h2>
           <p class="user-hero-sub">
-            Specialist AI agents split independent tracks, compute math inside a locked Python/Z3 sandbox, and audit every claim before answering.
+            Type any complex question below. Watch specialist agents split the work, verify numbers in code, and trace the live rollout road.
           </p>
         </div>
 
@@ -278,7 +352,7 @@
                 placeholder="Ask a complex question, budget audit, SLA verification, or codebase review…"
                 aria-label="Enter your prompt"
               ></textarea>
-              <button type="submit" id="btn-user-ask" class="btn-user-ask">
+              <button type="submit" id="btn-user-ask" class="btn-user-ask magnetic-btn">
                 <span id="btn-user-ask-label">Ask</span>
                 <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
               </button>
@@ -313,7 +387,7 @@
               </div>
             </div>
 
-            <!-- Optional Collapsible Settings Tray (keeps User UI ultra-clean) -->
+            <!-- Optional Collapsible Settings Tray -->
             <div id="user-settings-tray" class="user-settings-tray" hidden>
               <div class="user-settings-grid">
                 <label class="field-group">
@@ -361,6 +435,26 @@
           </form>
         </div>
 
+        <!-- Subtle Infinite Marquee Capability Ribbon (Magic UI style) -->
+        <div class="user-marquee" aria-hidden="true">
+          <div class="user-marquee-track">
+            <span>SQLite SCADG Proof Graph</span><i>·</i>
+            <span>Isolated Python / SymPy / Z3 Sandbox</span><i>·</i>
+            <span>Stage 3A Pure-Code Gate</span><i>·</i>
+            <span>3 Context-Blind Auditors</span><i>·</i>
+            <span>Bounded ATMS Rework Loop</span><i>·</i>
+            <span>Atomic Patch Apply &amp; Rollback</span><i>·</i>
+            <span>Blind A/B Evaluation</span><i>·</i>
+            <span>SQLite SCADG Proof Graph</span><i>·</i>
+            <span>Isolated Python / SymPy / Z3 Sandbox</span><i>·</i>
+            <span>Stage 3A Pure-Code Gate</span><i>·</i>
+            <span>3 Context-Blind Auditors</span><i>·</i>
+            <span>Bounded ATMS Rework Loop</span><i>·</i>
+            <span>Atomic Patch Apply &amp; Rollback</span><i>·</i>
+            <span>Blind A/B Evaluation</span><i>·</i>
+          </div>
+        </div>
+
         <!-- 1-Click Starter Prompts -->
         <div class="user-samples-row" aria-label="Example prompts">
           <span class="user-recent-label">Try Asking:</span>
@@ -384,7 +478,7 @@
 
       <!-- Active Run Behind-the-Scenes Roadmap + Verified Answer -->
       <div id="user-result-area" class="user-result-area" hidden>
-        <!-- Active Prompt & Live Progress Strip -->
+        <!-- Unified Sculptural Run Header + Live Radial Trust Gauge -->
         <section class="user-status-card spotlight-card" aria-label="Active run progress">
           <div class="user-status-top">
             <div class="user-status-prompt-wrap">
@@ -409,11 +503,10 @@
           <div class="user-progress-track" aria-hidden="true">
             <div id="user-progress-fill" class="user-progress-fill" style="width: 0%"></div>
           </div>
+          <!-- Sculptural Inline Telemetry Dock (replaces generic 4 colored-top AI boxes) -->
+          <div id="user-bento-stats" class="user-telemetry-dock" aria-label="Run verification metrics"></div>
           <div id="user-error-banner" class="alert-band alert-error" role="alert" hidden></div>
         </section>
-
-        <!-- 4-Tile Bento Live Telemetry Strip -->
-        <section id="user-bento-stats" class="user-bento-stats" aria-label="Run verification metrics"></section>
 
         <!-- Visual Winding-Road Behind-the-Scenes Roadmap -->
         <section class="user-roadmap-card spotlight-card" aria-label="Behind the scenes execution roadmap">
