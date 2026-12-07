@@ -73,8 +73,10 @@ const state = {
   panelMode: "user",
   userMode: "team",
   userRoadmapCollapsed: false,
+  userRoadPin: null,
   userProofNodeId: null,
   userPairedBaselineId: null,
+  landingTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -553,6 +555,9 @@ function applyTheme(themeName) {
   }
   if (state.detail && state.activeView === "dag") {
     renderDagView();
+  }
+  if (state.detail && state.panelMode === "user") {
+    renderUserRolloutRoad(state.detail);
   }
 }
 
@@ -3067,6 +3072,520 @@ function buildUserRoadmapHtml(detail) {
     .join("");
 }
 
+function buildUserRoadStages(detail) {
+  const status = detail.status || {};
+  const snap = detail.snapshot || {};
+  const events = detail.events || [];
+  const messages = detail.messages || [];
+  const audit = detail.prose_audit || null;
+
+  const runState = String(status.state || "PENDING").toUpperCase();
+  const isBaseline = String(status.run_type || "team").toLowerCase() === "baseline";
+  const running = isRunActive(runState);
+  const failed = runState === "FAILED" || runState === "CANCELLED";
+
+  const tasks = snap.tasks || [];
+  const promptFacts = (snap.prompt_facts || []).filter((p) => p.id !== "P0");
+  const constraints = snap.constraints || [];
+  const evidence = snap.evidence || [];
+  const figures = snap.figures || [];
+  const rejections = snap.rejections || [];
+  const patches = snap.patches || [];
+  const appliedPatches = patches.filter((p) => p.applied);
+  const backups = detail.backups || [];
+
+  // Tool summary badges
+  const toolCounts = new Map();
+  for (const ev of evidence) {
+    const label = SOURCE_LABELS[String(ev.source_type || "").toUpperCase()] || ev.source_type || "Tool";
+    toolCounts.set(label, (toolCounts.get(label) || 0) + 1);
+  }
+  if (isBaseline && toolCounts.size === 0) {
+    for (const ev of events) {
+      if (ev.type === "baseline_tool_call") {
+        const tname = String(ev.payload?.tool || "tool");
+        toolCounts.set(tname, (toolCounts.get(tname) || 0) + 1);
+      }
+    }
+  }
+  const toolBadgesHtml = [...toolCounts.entries()]
+    .map(([label, n]) => `<span class="roadmap-chip chip-live">${escapeHtml(label)} ×${n}</span>`)
+    .join("");
+
+  const waves = computeTaskWaves(tasks);
+  const waveCount = waves.size;
+  const verifiedTasks = tasks.filter((t) => String(t.status || "").toUpperCase() === "VERIFIED").length;
+  const activeTasks = tasks.filter((t) =>
+    ["RUNNING", "REWORK"].includes(String(t.status || "").toUpperCase()),
+  ).length;
+  const hasPlan = tasks.length > 0 || promptFacts.length > 0;
+  const allTasksSettled =
+    tasks.length > 0 &&
+    tasks.every((t) =>
+      ["VERIFIED", "BACKED_OFF", "FAILED", "CANCELLED"].includes(String(t.status || "").toUpperCase()),
+    );
+  const hasAnswer = Boolean(detail.final_answer);
+
+  // Pin 1: PLAN
+  const p1State = hasPlan || !running ? (failed && !hasPlan ? "fault" : "done") : "active";
+  const p1Stat =
+    p1State === "fault"
+      ? "Blocked"
+      : p1State === "active"
+        ? "Planning…"
+        : isBaseline
+          ? "Direct Intake"
+          : `${tasks.length || 1} Task${(tasks.length || 1) === 1 ? "" : "s"} · ${waveCount || 1}W`;
+  const lockedChips = [
+    ...promptFacts.slice(0, 3).map((pf) => {
+      const q = String(pf.quote || "").trim();
+      const short = q.length > 64 ? `${q.slice(0, 63).trimEnd()}…` : q;
+      return `<span class="roadmap-chip" title="${escapeHtml(q)}"><strong>@${escapeHtml(pf.id)}</strong> ${escapeHtml(short)}</span>`;
+    }),
+    ...constraints.slice(0, 2).map(
+      (c) =>
+        `<span class="roadmap-chip chip-verified"><strong>Rule @${escapeHtml(c.id)}:</strong> ${escapeHtml(c.expression_py || c.description || "")}</span>`,
+    ),
+  ].join("");
+
+  // Pin 2: SPECIALISTS
+  let p2State = "pending";
+  if (isBaseline) {
+    p2State = hasAnswer || runState === "COMPLETED" ? "done" : failed ? "fault" : running ? "active" : "pending";
+  } else if (allTasksSettled || hasAnswer || runState === "COMPLETED") {
+    p2State = "done";
+  } else if (failed) {
+    p2State = hasPlan ? "fault" : "pending";
+  } else if (hasPlan || runState === "RUNNING" || activeTasks > 0) {
+    p2State = "active";
+  }
+  const p2Stat = isBaseline
+    ? `${status.llm_calls ?? 0} Turns`
+    : p2State === "active"
+      ? `${activeTasks || 1} Active`
+      : tasks.length > 0
+        ? `${verifiedTasks}/${tasks.length} Verified`
+        : "Waiting";
+
+  const taskCardsHtml =
+    tasks.length > 0
+      ? `<div class="roadmap-task-grid">${[...waves.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .flatMap(([waveIdx, list]) =>
+            list.map((t) => {
+              const tst = String(t.status || "PENDING").toUpperCase();
+              const tone = statusTone(tst);
+              const friendlyStatus =
+                tst === "VERIFIED"
+                  ? t.rework_count > 0
+                    ? `Verified (${t.rework_count} rework)`
+                    : "Verified"
+                  : tst === "RUNNING"
+                    ? "Working…"
+                    : tst === "REWORK"
+                      ? "Auto-Fixing…"
+                      : tst;
+              return `
+                <div class="roadmap-task-card task-${escapeHtml(tone)}">
+                  <div class="roadmap-task-top">
+                    <span class="roadmap-task-id">WAVE ${waveIdx + 1} · ${escapeHtml(t.task_id)}</span>
+                    <span class="${badgeClassForStatus(tst)}">${escapeHtml(friendlyStatus)}</span>
+                  </div>
+                  <div class="roadmap-task-title">${escapeHtml(t.title || t.objective || t.task_id)}</div>
+                  <div class="roadmap-task-meta">${escapeHtml(humanizeSkill(t.meta_skill))}${t.owner_globs?.length ? ` · Files: ${escapeHtml(t.owner_globs.join(", "))}` : ""}</div>
+                </div>`;
+            }),
+          )
+          .join("")}</div>`
+      : "";
+  const peerHighlights = messages
+    .filter((m) => String(m.intent || "").toUpperCase() !== "REWORK_TICKET")
+    .slice(0, 2)
+    .map((m) => {
+      const txt = String(m.payload || "").trim();
+      const short = txt.length > 135 ? `${txt.slice(0, 134).trimEnd()}…` : txt;
+      return `<div class="roadmap-callout callout-info"><strong>Peer Handoff (${escapeHtml(m.from_agent)} → ${escapeHtml(m.to_agent)}):</strong> ${escapeHtml(short)}</div>`;
+    })
+    .join("");
+
+  // Pin 3: SANDBOX & PROOFS
+  let p3State = "pending";
+  if (evidence.length > 0 || figures.length > 0 || hasAnswer || runState === "COMPLETED") {
+    p3State = running && !allTasksSettled ? "active" : "done";
+  } else if (failed) {
+    p3State = "pending";
+  } else if (p2State === "active") {
+    p3State = "active";
+  }
+  const p3Stat = `${evidence.length} Tools · ${figures.length} Figs`;
+  const evSnippetsHtml = evidence
+    .slice(0, 4)
+    .map((ev) => {
+      const lbl = SOURCE_LABELS[String(ev.source_type || "").toUpperCase()] || ev.source_type || "Proof";
+      const out = String(ev.quote_or_stdout || "").replace(/\s+/g, " ").trim();
+      const short = out.length > 70 ? `${out.slice(0, 69).trimEnd()}…` : out;
+      return `<button type="button" class="roadmap-chip chip-live" data-cite-id="${escapeHtml(ev.id)}" title="Click to inspect full proof"><strong>@${escapeHtml(ev.id)}</strong> (${escapeHtml(lbl)}): ${escapeHtml(short || ev.locator || "verified")}</button>`;
+    })
+    .join("");
+
+  // Pin 4: AUDIT GATE
+  let p4State = "pending";
+  if (hasAnswer || runState === "COMPLETED") {
+    p4State = rejections.length > 0 && failed ? "warn" : "done";
+  } else if (runState === "AUDITING" || rejections.length > 0) {
+    p4State = running ? "active" : failed ? "fault" : "done";
+  } else if (allTasksSettled) {
+    p4State = "done";
+  }
+  const p4Stat = isBaseline
+    ? "No Peer Gate"
+    : p4State === "pending"
+      ? "Waiting"
+      : rejections.length > 0
+        ? `${rejections.length} Caught & Fixed`
+        : "Clean Pass";
+  const rejCallouts = rejections
+    .slice(0, 2)
+    .map((r) => {
+      const ev = String(r.concrete_evidence || "").trim();
+      const short = ev.length > 155 ? `${ev.slice(0, 154).trimEnd()}…` : ev;
+      return `<div class="roadmap-callout"><strong>Caught by ${escapeHtml(r.auditor_name || "Stage 3A")}:</strong> ${escapeHtml(short)}</div>`;
+    })
+    .join("");
+  const patchCallout =
+    appliedPatches.length > 0
+      ? `<div class="roadmap-callout callout-ok"><strong>Safe Workspace Patch:</strong> Applied verified edit to ${appliedPatches
+          .map((p) => `<code>${escapeHtml(p.relative_path)}</code>`)
+          .join(", ")}${backups.length > 0 ? " · Automatic pre-edit rollback backup saved." : "."}</div>`
+      : "";
+
+  // Pin 5: VERIFIED ANSWER
+  let p5State = "pending";
+  if (hasAnswer && !running) {
+    p5State = audit && audit.unbacked_figures_count > 0 ? "warn" : "done";
+  } else if (failed) {
+    p5State = "fault";
+  } else if (runState === "SYNTHESIZING" || (running && allTasksSettled)) {
+    p5State = "active";
+  }
+  const p5Stat =
+    p5State === "pending"
+      ? "Waiting"
+      : p5State === "active"
+        ? "Synthesizing…"
+        : failed
+          ? runState
+          : audit && audit.unbacked_figures_count === 0
+            ? "0 Unbacked"
+            : audit
+              ? `${audit.unbacked_figures_count} Unbacked`
+              : "Ready";
+
+  return [
+    {
+      pin: 1,
+      short: "PLAN",
+      color: "#6366f1",
+      state: p1State,
+      stat: p1Stat,
+      title: "Lead Architect · Plan & Lock Rules",
+      desc:
+        p1State === "fault"
+          ? "Lead Architect could not complete planning (check your model API key or provider in Model & Options)."
+          : isBaseline
+            ? "Single-Agent Baseline takes the prompt directly without splitting into parallel tracks."
+            : p1State === "active"
+              ? "Lead Architect is analyzing your prompt, checking parallelizability, and locking immutable facts and constraints."
+              : `Split into ${tasks.length || 1} specialist task${(tasks.length || 1) === 1 ? "" : "s"} across ${waveCount || 1} wave${(waveCount || 1) === 1 ? "" : "s"}, locking ${promptFacts.length} prompt fact${promptFacts.length === 1 ? "" : "s"} and ${constraints.length} hard rule${constraints.length === 1 ? "" : "s"}.`,
+      extra: lockedChips ? `<div class="roadmap-chips">${lockedChips}</div>` : "",
+    },
+    {
+      pin: 2,
+      short: "SPECIALISTS",
+      color: "#06b6d4",
+      state: p2State,
+      stat: p2Stat,
+      title: isBaseline ? "Single-Agent ReAct Loop" : "Parallel DAG Specialists & P2P Handoffs",
+      desc: isBaseline
+        ? `Executed ${status.llm_calls ?? 0} sequential LLM turns inside a single context window.`
+        : p2State === "pending"
+          ? "Specialists launch automatically once the Lead Architect finishes compiling the task DAG."
+          : `Specialists executed ${verifiedTasks}/${tasks.length || 1} task${(tasks.length || 1) === 1 ? "" : "s"} in isolated contexts with peer-to-peer handoffs.`,
+      extra: `${taskCardsHtml}${peerHighlights ? `<div class="roadmap-callout-list">${peerHighlights}</div>` : ""}`,
+    },
+    {
+      pin: 3,
+      short: "SANDBOX",
+      color: "#8b5cf6",
+      state: p3State,
+      stat: p3Stat,
+      title: "Locked Python / Z3 Sandbox & Hashed Proofs",
+      desc:
+        evidence.length > 0
+          ? `Executed ${evidence.length} offline tool proof${evidence.length === 1 ? "" : "s"} and tracked ${figures.length} grounded figure${figures.length === 1 ? "" : "s"} inside the isolated sandbox. Click any proof pill below to view its exact script & output.`
+          : "All numeric calculations and logic checks offload to the locked Python/SymPy/Z3 sandbox (zero mental math).",
+      extra: `${toolBadgesHtml ? `<div class="roadmap-chips">${toolBadgesHtml}</div>` : ""}${evSnippetsHtml ? `<div class="roadmap-chips">${evSnippetsHtml}</div>` : ""}`,
+    },
+    {
+      pin: 4,
+      short: "AUDIT GATE",
+      color: "#f59e0b",
+      state: p4State,
+      stat: p4Stat,
+      title: "Two-Stage Verification & Bounded Auto-Fix",
+      desc: isBaseline
+        ? "Single-Agent Baseline skips multi-agent peer review; its final prose is scored symmetrically at Step 5."
+        : rejections.length > 0
+          ? `Pure-code Stage 3A caught ${rejections.length} unbacked defect${rejections.length === 1 ? "" : "s"} and forced surgical rework so zero bad numbers leaked into your answer.`
+          : "Pure-code math replay (Stage 3A) + 3 persuasion-stripped blind auditors (Stage 3B) verified every figure, unit, and constraint cleanly.",
+      extra:
+        rejCallouts || patchCallout
+          ? `<div class="roadmap-callout-list">${rejCallouts}${patchCallout}</div>`
+          : "",
+    },
+    {
+      pin: 5,
+      short: "VERIFIED",
+      color: "#10b981",
+      state: p5State,
+      stat: p5Stat,
+      title: "Single-Voice Verified Answer",
+      desc:
+        failed
+          ? status.error || "Execution stopped before finalizing an answer."
+          : audit
+            ? `Final answer audited: ${audit.extracted_figures_count} figure${audit.extracted_figures_count === 1 ? "" : "s"} checked, ${audit.unbacked_figures_count} unbacked, ${audit.assumption_markers} assumption${audit.assumption_markers === 1 ? "" : "s"}, ${audit.gap_markers} knowledge gap${audit.gap_markers === 1 ? "" : "s"}.`
+            : p5State === "active"
+              ? "Synthesizing one clean single-voice answer from verified SCADG nodes only…"
+              : "Final verified answer is ready below.",
+      extra:
+        audit?.unbacked_figures?.length
+          ? `<div class="roadmap-callout">Flagged unbacked figures: <strong>${escapeHtml(audit.unbacked_figures.join(", "))}</strong></div>`
+          : "",
+    },
+  ];
+}
+
+function renderUserRolloutRoad(detail) {
+  const canvas = $("user-road-canvas");
+  const deck = $("user-road-detail");
+  const pillEl = $("user-road-pill");
+  if (!canvas || !deck) return;
+
+  const stages = buildUserRoadStages(detail);
+  const status = detail.status || {};
+  const runState = String(status.state || "PENDING").toUpperCase();
+  const running = isRunActive(runState);
+  const failed = runState === "FAILED" || runState === "CANCELLED";
+
+  if (pillEl) {
+    pillEl.classList.remove("is-live", "is-fault");
+    if (running) {
+      pillEl.classList.add("is-live");
+      pillEl.textContent = `● LIVE · ${Math.round((status.progress || 0) * 100)}%`;
+    } else if (failed) {
+      pillEl.classList.add("is-fault");
+      pillEl.textContent = `✕ ${runState}`;
+    } else {
+      const unb = detail.prose_audit?.unbacked_figures_count;
+      pillEl.textContent =
+        unb === 0 ? "✓ VERIFIED · 0 UNBACKED" : unb > 0 ? `⚠ ${unb} UNBACKED` : "✓ PIPELINE COMPLETE";
+    }
+  }
+
+  // Auto-select active live pin (or Pin 2 / Pin 4 if user hasn't clicked a pin yet)
+  const activeStage = stages.find((s) => s.state === "active") || stages.find((s) => s.state === "fault");
+  if (running && activeStage) {
+    state.userRoadPin = activeStage.pin;
+  } else if (!state.userRoadPin || state.userRoadPin < 1 || state.userRoadPin > 5) {
+    state.userRoadPin = activeStage ? activeStage.pin : 2;
+  }
+
+  // Exact peak/valley coordinates matching the curved sinusoidal road
+  const coords = [
+    { x: 125, y: 112 }, // Peak 1
+    { x: 320, y: 196 }, // Valley 1
+    { x: 520, y: 112 }, // Peak 2
+    { x: 720, y: 196 }, // Valley 2
+    { x: 915, y: 112 }, // Peak 3
+  ];
+
+  const isLight = state.theme === "light";
+  const roadStroke = isLight ? "#1e293b" : "#162036";
+  const roadEdge = isLight ? "#334155" : "#334155";
+  const labelInk = isLight ? "#0f172a" : "#f8fafc";
+  const subInk = isLight ? "#475569" : "#94a3b8";
+
+  const roadPath =
+    "M 28 178 C 60 132, 88 112, 125 112 C 195 112, 250 196, 320 196 C 390 196, 450 112, 520 112 C 590 112, 650 196, 720 196 C 790 196, 845 112, 915 112 C 952 112, 980 132, 1012 178";
+
+  const pinsSvg = stages
+    .map((st, idx) => {
+      const pt = coords[idx];
+      const selected = state.userRoadPin === st.pin;
+      const isActive = st.state === "active";
+      const isDone = st.state === "done";
+      const isFault = st.state === "fault";
+      const pinColor = isFault
+        ? "#f43f5e"
+        : st.state === "pending"
+          ? isLight
+            ? "#94a3b8"
+            : "#475569"
+          : st.color;
+      // Teardrop pin anchored with tip at (pt.x, pt.y - 10)
+      const cx = pt.x;
+      const tipY = pt.y - 10;
+      const bulbY = tipY - 38;
+      const cls = `road-pin-group${selected ? " is-selected" : ""}${isActive ? " is-active-stage" : ""}`;
+      return `
+        <g class="${cls}" data-road-pin="${st.pin}" role="button" tabindex="0" aria-label="Step ${st.pin}: ${escapeHtml(st.short)} (${escapeHtml(st.stat)})">
+          <rect x="${cx - 66}" y="22" width="132" height="252" fill="transparent"/>
+          <g class="road-pin-marker">
+            ${
+              selected || isActive
+                ? `<circle cx="${cx}" cy="${bulbY}" r="33" fill="${pinColor}" opacity="0.24"/>`
+                : ""
+            }
+            <path d="M ${cx} ${tipY} C ${cx - 18} ${tipY - 14}, ${cx - 26} ${bulbY + 8}, ${cx - 26} ${bulbY} A 26 26 0 1 1 ${cx + 26} ${bulbY} C ${cx + 26} ${bulbY + 8}, ${cx + 18} ${tipY - 14}, ${cx} ${tipY} Z"
+                  fill="${pinColor}" stroke="${selected ? "#ffffff" : "rgba(255,255,255,0.45)"}" stroke-width="${selected ? "2.8" : "1.5"}"/>
+            <circle cx="${cx}" cy="${bulbY}" r="14.5" fill="#ffffff"/>
+            <text x="${cx}" y="${bulbY + 5.5}" text-anchor="middle" fill="${pinColor}" font-family="Barlow, sans-serif" font-size="16" font-weight="800">${st.pin}</text>
+            ${
+              isDone
+                ? `<circle cx="${cx + 19}" cy="${bulbY - 19}" r="8.5" fill="#10b981" stroke="#ffffff" stroke-width="1.8"/>
+                   <path d="M ${cx + 15.5} ${bulbY - 19} L ${cx + 18} ${bulbY - 16.5} L ${cx + 22.8} ${bulbY - 21.8}" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`
+                : ""
+            }
+          </g>
+          <text x="${cx}" y="246" text-anchor="middle" fill="${selected ? pinColor : labelInk}" font-family="Barlow, sans-serif" font-size="13.5" font-weight="800" letter-spacing="0.06em">${escapeHtml(st.short)}</text>
+          <text x="${cx}" y="265" text-anchor="middle" fill="${subInk}" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">${escapeHtml(st.stat)}</text>
+        </g>`;
+    })
+    .join("");
+
+  canvas.innerHTML = `
+    <svg class="road-svg" viewBox="0 0 1040 280" role="img" aria-label="Curved 5-step rollout road">
+      <defs>
+        <linearGradient id="roadNeon" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#6366f1"/>
+          <stop offset="30%" stop-color="#06b6d4"/>
+          <stop offset="55%" stop-color="#8b5cf6"/>
+          <stop offset="78%" stop-color="#f59e0b"/>
+          <stop offset="100%" stop-color="#10b981"/>
+        </linearGradient>
+      </defs>
+      <!-- Outer neon road halo -->
+      <path pointer-events="none" d="${roadPath}" fill="none" stroke="url(#roadNeon)" stroke-width="34" stroke-linecap="round" opacity="${isLight ? "0.24" : "0.34"}"/>
+      <!-- Asphalt highway body -->
+      <path pointer-events="none" d="${roadPath}" fill="none" stroke="${roadEdge}" stroke-width="30" stroke-linecap="round"/>
+      <path pointer-events="none" d="${roadPath}" fill="none" stroke="${roadStroke}" stroke-width="25" stroke-linecap="round"/>
+      <!-- Dashed center lane markings -->
+      <path pointer-events="none" d="${roadPath}" fill="none" stroke="rgba(248, 250, 252, 0.85)" stroke-width="2.4" stroke-dasharray="14 11" stroke-linecap="round" class="${running ? "road-dash-live" : ""}"/>
+      ${pinsSvg}
+    </svg>
+  `;
+
+  // Render selected pin's interactive Stage Detail Deck
+  const cur = stages.find((s) => s.pin === state.userRoadPin) || stages[0];
+  deck.innerHTML = `
+    <div class="road-deck-header">
+      <div class="road-deck-title-wrap">
+        <span class="road-deck-step-badge" style="background:${cur.color};">STEP 0${cur.pin} · ${escapeHtml(cur.short)}</span>
+        <h4 class="road-deck-title">${escapeHtml(cur.title)}</h4>
+        <span class="${cur.state === "done" ? "badge badge-verified" : cur.state === "active" ? "badge badge-live" : cur.state === "warn" ? "badge badge-warn" : cur.state === "fault" ? "badge badge-fault" : "badge"}">${escapeHtml(cur.stat)}</span>
+      </div>
+      <div class="road-deck-nav">
+        <button type="button" class="btn-inline-action" data-road-step-delta="-1" ${cur.pin <= 1 ? "disabled" : ""}>Prev</button>
+        <button type="button" class="btn-inline-action" data-road-step-delta="1" ${cur.pin >= 5 ? "disabled" : ""}>Next</button>
+      </div>
+    </div>
+    <p class="roadmap-step-desc">${escapeHtml(cur.desc)}</p>
+    ${cur.extra || ""}
+  `;
+}
+
+/* ---------- 8-Second Cinematic Landing Page Controller ---------- */
+const LANDING_BOOT_MESSAGES = [
+  "Booting Lead Architect & Adaptive Decomposability Gate…",
+  "Arming isolated Python, SymPy & Z3 verification sandbox…",
+  "Connecting Pure-Code Stage 3A & 3 Context-Blind Auditors…",
+  "Workspace ready — launching Verified Multi-Agent Console!",
+];
+
+function dismissLandingIntro({ goAdmin = false } = {}) {
+  const el = $("landing-intro");
+  if (state.landingTimer) {
+    clearInterval(state.landingTimer);
+    state.landingTimer = null;
+  }
+  try {
+    window.sessionStorage.setItem("coc_intro_seen", "1");
+  } catch {
+    // ignore storage failures
+  }
+  if (el && !el.hasAttribute("hidden")) {
+    el.classList.add("is-leaving");
+    setTimeout(() => {
+      el.setAttribute("hidden", "");
+      el.classList.remove("is-leaving");
+    }, 480);
+  }
+  if (goAdmin) {
+    switchPanelMode("admin");
+  }
+}
+
+function startLandingIntro({ force = false } = {}) {
+  const el = $("landing-intro");
+  if (!el) return;
+  const params = new URLSearchParams(window.location.search);
+  const skipParam = params.get("skip_intro") === "1";
+  let alreadySeen = false;
+  try {
+    alreadySeen = window.sessionStorage.getItem("coc_intro_seen") === "1";
+  } catch {
+    alreadySeen = false;
+  }
+  if (!force && (skipParam || alreadySeen || state.panelMode === "admin")) {
+    el.setAttribute("hidden", "");
+    return;
+  }
+
+  if (state.landingTimer) {
+    clearInterval(state.landingTimer);
+    state.landingTimer = null;
+  }
+
+  el.classList.remove("is-leaving");
+  el.removeAttribute("hidden");
+
+  const durationMs = 8000;
+  const startedAt = Date.now();
+  const bar = $("landing-progress-bar");
+  const msgEl = $("landing-stage-msg");
+  const cdEl = $("landing-countdown");
+
+  const tick = () => {
+    const elapsed = Date.now() - startedAt;
+    const pct = Math.min(100, (elapsed / durationMs) * 100);
+    const remSec = Math.max(0, Math.ceil((durationMs - elapsed) / 1000));
+    const msgIdx = Math.min(
+      LANDING_BOOT_MESSAGES.length - 1,
+      Math.floor((elapsed / durationMs) * LANDING_BOOT_MESSAGES.length),
+    );
+    if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+    if (msgEl) msgEl.textContent = LANDING_BOOT_MESSAGES[msgIdx];
+    if (cdEl) cdEl.textContent = remSec > 0 ? `Entering in ${remSec}s` : "Entering now…";
+    if (elapsed >= durationMs) {
+      dismissLandingIntro();
+    }
+  };
+
+  tick();
+  state.landingTimer = setInterval(tick, 100);
+}
+
 function renderUserProofDrawer() {
   const drawer = $("user-proof-drawer");
   if (!drawer) return;
@@ -3269,17 +3788,17 @@ function renderUserPanel() {
     `;
   }
 
-  // Roadmap steps
+  // Winding-Road Behind-the-Scenes Roadmap
   const stepsEl = $("user-roadmap-steps");
   if (stepsEl) {
-    stepsEl.innerHTML = buildUserRoadmapHtml(detail);
+    renderUserRolloutRoad(detail);
     if (state.userRoadmapCollapsed) stepsEl.setAttribute("hidden", "");
     else stepsEl.removeAttribute("hidden");
   }
   if ($("user-roadmap-toggle-label")) {
     $("user-roadmap-toggle-label").textContent = state.userRoadmapCollapsed
-      ? "Expand Roadmap"
-      : "Collapse Roadmap";
+      ? "Show Road"
+      : "Hide Road";
   }
 
   // Trust badges strip
@@ -3470,6 +3989,11 @@ function wireEvents() {
       showToast("Example prompt loaded — click Ask to run live!");
     });
   });
+
+  // 8-Second Landing Page controls
+  $("btn-landing-enter")?.addEventListener("click", () => dismissLandingIntro({ goAdmin: false }));
+  $("btn-landing-admin")?.addEventListener("click", () => dismissLandingIntro({ goAdmin: true }));
+  $("btn-replay-intro")?.addEventListener("click", () => startLandingIntro({ force: true }));
 
   // User / Admin Dual-Panel Switcher
   document.querySelectorAll(".panel-switch-btn").forEach((btn) => {
@@ -3733,9 +4257,25 @@ function wireEvents() {
       return;
     }
 
+    const roadPin = e.target.closest("[data-road-pin]");
+    if (roadPin && state.detail) {
+      state.userRoadPin = Number(roadPin.dataset.roadPin) || 1;
+      renderUserRolloutRoad(state.detail);
+      return;
+    }
+
+    const roadDelta = e.target.closest("[data-road-step-delta]");
+    if (roadDelta && state.detail) {
+      const delta = Number(roadDelta.dataset.roadStepDelta) || 0;
+      state.userRoadPin = Math.max(1, Math.min(5, (state.userRoadPin || 1) + delta));
+      renderUserRolloutRoad(state.detail);
+      return;
+    }
+
     const userPickRun = e.target.closest("[data-user-pick-run]");
     if (userPickRun) {
       state.userProofNodeId = null;
+      state.userRoadPin = null;
       selectRun(userPickRun.dataset.userPickRun);
       return;
     }
@@ -3950,6 +4490,7 @@ async function init() {
     if ($("prompt-toggle-hint")) $("prompt-toggle-hint").textContent = "Show";
   }
   wireEvents();
+  startLandingIntro({ force: false });
   await fetchCapabilities();
   await fetchRuns({ autoSelect: true });
   renderHeaderAndStages({ animateFlap: false });

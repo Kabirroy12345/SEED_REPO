@@ -14,6 +14,75 @@
     <div class="aurora-orb aurora-orb-3"></div>
     <div class="aurora-grid"></div>
   </div>
+
+  <!-- 8-Second Cinematic Landing Page Overlay (Auto-enters User Workspace, skippable anytime) -->
+  <section id="landing-intro" class="landing-intro" aria-label="Chain of Command welcome experience" hidden>
+    <div class="landing-card">
+      <div class="landing-emblem" aria-hidden="true">
+        <div class="landing-ring landing-ring-outer"></div>
+        <div class="landing-ring landing-ring-inner"></div>
+        <div class="landing-core">
+          <svg class="ic ic-lg"><use href="#ic-arrow-right"/></svg>
+        </div>
+      </div>
+
+      <span class="landing-kicker">
+        <span class="eyebrow-dot" aria-hidden="true"></span>
+        SEED HACKATHON 2026 · BRIEF 02 · OFFLINE-FIRST MULTI-AGENT RUNTIME
+      </span>
+
+      <h1 class="landing-title">
+        Chain of <span class="gradient-text">Command</span>
+      </h1>
+      <p class="landing-tagline">
+        Don&apos;t trust a single guessing AI. Watch specialist agents plan, prove math in Python &amp; Z3, catch hallucinations blindly, and deliver one verified answer.
+      </p>
+
+      <div class="landing-pillars" aria-label="Core capabilities">
+        <div class="landing-pillar lp-1">
+          <span class="lp-num">01</span>
+          <strong>Adaptive DAG</strong>
+          <span>Parallel waves + barriers</span>
+        </div>
+        <div class="landing-pillar lp-2">
+          <span class="lp-num">02</span>
+          <strong>Locked Sandbox</strong>
+          <span>Real Python, SymPy &amp; Z3</span>
+        </div>
+        <div class="landing-pillar lp-3">
+          <span class="lp-num">03</span>
+          <strong>2-Stage Audit</strong>
+          <span>Pure code + 3 blind judges</span>
+        </div>
+        <div class="landing-pillar lp-4">
+          <span class="lp-num">04</span>
+          <strong>0 Hallucinations</strong>
+          <span>Click any number = proof</span>
+        </div>
+      </div>
+
+      <div class="landing-progress-wrap">
+        <div class="landing-progress-meta">
+          <span id="landing-stage-msg">Initializing SCADG proof graph &amp; verification engines…</span>
+          <span id="landing-countdown" class="mono-meta">Entering in 8s</span>
+        </div>
+        <div class="landing-progress-track">
+          <div id="landing-progress-bar" class="landing-progress-bar"></div>
+        </div>
+      </div>
+
+      <div class="landing-actions">
+        <button type="button" id="btn-landing-enter" class="btn-user-ask landing-cta">
+          <span>Enter Workspace Now</span>
+          <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+        </button>
+        <button type="button" id="btn-landing-admin" class="btn-inline-action btn-admin-glow landing-sec-btn">
+          <span>Jump to Admin Console</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
   <a class="skip-link" href="#main-workbench">Skip to workbench</a>
 
   <!-- Unified 2px geometric wayfinding SVG icon sprite -->
@@ -222,7 +291,11 @@
                 <button type="button" class="user-mode-pill" data-user-mode="ab_pair">A/B Race</button>
               </div>
               <div class="user-toolbar-right">
-                <span class="kbd-hint" aria-hidden="true">Enter ↵ to submit</span>
+                <span class="kbd-hint" aria-hidden="true">Enter ↵</span>
+                <button type="button" id="btn-replay-intro" class="btn-inline-action" title="Replay 8-second welcome landing screen">
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-loop"/></svg>
+                  <span>8s Intro</span>
+                </button>
                 <button
                   type="button"
                   id="btn-user-settings-toggle"
@@ -234,7 +307,7 @@
                   <span>Model &amp; Options</span>
                 </button>
                 <button type="button" id="btn-user-open-admin" class="btn-inline-action btn-admin-glow">
-                  <span>Heavy Admin View</span>
+                  <span>Admin Console</span>
                   <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
                 </button>
               </div>
@@ -342,20 +415,27 @@
         <!-- 4-Tile Bento Live Telemetry Strip -->
         <section id="user-bento-stats" class="user-bento-stats" aria-label="Run verification metrics"></section>
 
-        <!-- Visual Behind-the-Scenes Roadmap -->
+        <!-- Visual Winding-Road Behind-the-Scenes Roadmap -->
         <section class="user-roadmap-card spotlight-card" aria-label="Behind the scenes execution roadmap">
           <div class="user-card-head">
             <div>
-              <h3 class="user-section-title">Behind-the-Scenes Roadmap</h3>
+              <h3 class="user-section-title">Behind-the-Scenes Rollout Road</h3>
               <p id="user-roadmap-subtitle" class="user-section-sub">
-                Live trace of how the AI team plans, calculates, checks, and synthesizes your answer
+                Click any milestone pin along the road to inspect what happened behind the scenes
               </p>
             </div>
-            <button type="button" id="btn-user-toggle-roadmap" class="btn-inline-action" aria-expanded="true">
-              <span id="user-roadmap-toggle-label">Collapse Roadmap</span>
-            </button>
+            <div class="roadmap-head-actions">
+              <span id="user-road-pill" class="road-status-pill">VERIFIED PIPELINE</span>
+              <button type="button" id="btn-user-toggle-roadmap" class="btn-inline-action" aria-expanded="true">
+                <span id="user-roadmap-toggle-label">Hide Road</span>
+              </button>
+            </div>
           </div>
-          <ol id="user-roadmap-steps" class="roadmap-timeline"></ol>
+
+          <div id="user-roadmap-steps" class="road-stage-wrap">
+            <div id="user-road-canvas" class="road-canvas"></div>
+            <div id="user-road-detail" class="road-detail-deck"></div>
+          </div>
         </section>
 
         <!-- Clean Verified Final Answer Card -->
